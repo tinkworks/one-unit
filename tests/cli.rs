@@ -3108,7 +3108,12 @@ fn rustdoc_workspace(name: &str) -> PathBuf {
 
 fn rustdoc_in(root: &Path, args: &[&str], path: Option<&std::ffi::OsStr>) -> (Option<i32>, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
-    cmd.arg("rustdoc").args(args).current_dir(root).env("CARGO_TARGET_DIR", root.join("target")).env("CARGO_HOME", root.join("cargo-home"));
+    cmd.arg("rustdoc")
+        .args(args)
+        .current_dir(root)
+        .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("CARGO_HOME", root.join("cargo-home"));
     for name in ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
         cmd.env_remove(name);
     }
@@ -3199,16 +3204,16 @@ fn rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
 fn rustdoc_documents_the_changed_crates_and_their_dependents_only() {
     let ws = Ws::new("rustdoc");
     ws.write("base/src/lib.rs", "/// See [`nothing`].\npub fn answer() -> u32 {\n    42\n}\n");
-    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[]);
+    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[("CARGO_TERM_COLOR", "never")]);
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("error: could not document `base`"), "{text}");
     ws.write("base/src/lib.rs", "/// Fine.\npub fn answer() -> u32 {\n    42\n}\n");
-    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[]);
+    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[("CARGO_TERM_COLOR", "never")]);
     assert_eq!(code, Some(0), "{text}");
     for documented in ["base", "app"] {
         assert!(text.contains(&format!("Documenting {documented} ")), "{documented} in {text}");
     }
     assert!(!text.contains("Documenting lone "), "{text}");
-    let (code, text) = ws.one_unit(".", &["rustdoc"], &[]);
+    let (code, text) = ws.one_unit(".", &["rustdoc"], &[("CARGO_TERM_COLOR", "never")]);
     assert_eq!(code, Some(2), "a base or a crate is needed: {text}");
 }
