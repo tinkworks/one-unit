@@ -3066,3 +3066,149 @@ fn stress_runs_the_tests_under_load() {
     let (code, err) = ws.one_unit(".", &["test", "--stress"], &env);
     assert_eq!(code, Some(1), "{err}");
 }
+
+/// One crate for each rustdoc lint, with the one defect that breaks it (`rustdoc -W help`, less `missing_doc_code_examples`,
+/// which stable rustdoc doesn't have). A lint that is off unless asked is asked for in the crate, as a repository that wants
+/// it would. The last is what only the second pass, with `--document-private-items`, reads: the docs of a private item.
+const RUSTDOC_DEFECTS: &[(&str, &str)] = &[
+    ("bare-urls", "//! Crate.\n\n/// See https://example.com now.\npub fn f() {}\n"),
+    ("broken-footnote", "//! Crate.\n\n/// A note[^missing].\npub fn f() {}\n"),
+    ("broken-intra-doc-links", "//! Crate.\n\n/// See [`nothing`].\npub fn f() {}\n"),
+    ("invalid-codeblock-attributes", "//! Crate.\n\n/// ```compile-fail\n/// let x = 1;\n/// ```\npub fn f() {}\n"),
+    ("invalid-html-tags", "//! Crate.\n\n/// An <unclosed> tag.\npub fn f() {}\n"),
+    ("invalid-markdown-table", "//! Crate.\n\n/// | a | b |\n/// |---|---|\n/// | x | y | z |\npub fn f() {}\n"),
+    ("invalid-rust-codeblocks", "//! Crate.\n\n/// ```rust\n/// fn main( {\n/// ```\npub fn f() {}\n"),
+    ("missing-crate-level-docs", "#![warn(rustdoc::missing_crate_level_docs)]\n\n/// A fn.\npub fn f() {}\n"),
+    ("private-doc-tests", "//! Crate.\n#![warn(rustdoc::private_doc_tests)]\n\n/// ```\n/// assert!(true);\n/// ```\nfn f() {}\n"),
+    ("private-intra-doc-links", "//! Crate.\n\n/// See [`Hidden`].\npub fn f() {}\n\nstruct Hidden;\n"),
+    ("redundant-explicit-links", "//! Crate.\n\n/// See [Other](Other).\npub fn f() {}\n\npub struct Other;\n"),
+    ("unescaped-backticks", "//! Crate.\n#![warn(rustdoc::unescaped_backticks)]\n\n/// Escape `this\npub fn f() {}\n"),
+    ("unused-footnote-definition", "//! Crate.\n\n/// Text.\n///\n/// [^unused]: text\npub fn f() {}\n"),
+    ("private-item-docs", "//! Crate.\n\n/// See [`nothing`].\nfn f() {}\n"),
+];
+
+/// A workspace of the crates above and `clean`, which breaks nothing, with a lockfile so `--locked` holds offline.
+fn rustdoc_workspace(name: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rustdoc").join(name);
+    drop(fs::remove_dir_all(&root));
+    let mut crates = RUSTDOC_DEFECTS.to_vec();
+    crates.push(("clean", "//! Crate.\n\n/// Fine, see [`g`].\npub fn f() {}\n\n/// Also fine.\npub fn g() {}\n"));
+    let mut lock = String::from("version = 4\n");
+    for (name, source) in &crates {
+        let dir = root.join("crates").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")).unwrap();
+        fs::write(dir.join("src/lib.rs"), source).unwrap();
+        lock.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"));
+    }
+    fs::write(root.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n").unwrap();
+    fs::write(root.join("Cargo.lock"), lock).unwrap();
+    root
+}
+
+fn rustdoc_in(root: &Path, args: &[&str], path: Option<&std::ffi::OsStr>) -> (Option<i32>, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+    cmd.arg("rustdoc").args(args).current_dir(root).env("CARGO_TARGET_DIR", root.join("target")).env("CARGO_HOME", root.join("cargo-home"));
+    for name in ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+        cmd.env_remove(name);
+    }
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    let out = cmd.output().expect("run one-unit");
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout))
+}
+
+/// Each defect fails the command, in its own crate and by its own lint, and the crate that breaks nothing doesn't. All at
+/// once: crates document in parallel, and nothing is rendered, so nothing waits for `target/doc/.lock`.
+#[test]
+fn rustdoc_fails_each_rustdoc_lint_and_only_the_crates_that_break_one() {
+    let root = rustdoc_workspace("lints");
+    let mut args = vec![];
+    for (name, _) in RUSTDOC_DEFECTS.iter().map(|(n, s)| (*n, *s)).chain([("clean", "")]) {
+        args.extend(["-p", name]);
+    }
+    let (code, text) = rustdoc_in(&root, &args, None);
+    assert_eq!(code, Some(1), "{text}");
+    for (name, _) in RUSTDOC_DEFECTS {
+        assert!(text.contains(&format!("error: could not document `{name}`")), "`{name}` passed: {text}");
+    }
+    assert!(!text.contains("could not document `clean`"), "{text}");
+    for (name, _) in RUSTDOC_DEFECTS.iter().filter(|(name, _)| *name != "private-item-docs") {
+        assert!(
+            text.contains(&format!("rustdoc::{name}")) || text.contains(&format!("rustdoc::{}", name.replace('-', "_"))),
+            "`rustdoc::{name}` not named: {text}"
+        );
+    }
+    assert!(last(&text).contains("FAILED: rustdoc"), "{text}");
+    let doc = root.join("target/doc");
+    assert!(!doc.join(".lock").exists(), "rustdoc never took the shared lock");
+    assert!(!doc.exists() || fs::read_dir(&doc).unwrap().next().is_none(), "nothing is rendered");
+    let (code, text) = rustdoc_in(&root, &["-p", "clean"], None);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, text) = rustdoc_in(&root, &["-p", "no-such-crate"], None);
+    assert_eq!(code, Some(125), "{text}");
+}
+
+/// A crate that passed isn't linted again while its sources, its flags and the toolchain are the same, even when every file
+/// is new to cargo; and it is when one of them changes.
+#[test]
+fn rustdoc_lints_a_crate_again_only_when_something_it_reads_changed() {
+    let root = rustdoc_workspace("reuse");
+    let shim = root.join("shim");
+    fs::create_dir_all(&shim).unwrap();
+    let log = root.join("rustdoc.log");
+    let which = Command::new("rustup").args(["which", "rustdoc"]).current_dir(&root).output().expect("rustup which");
+    let real = String::from_utf8(which.stdout).unwrap().trim().to_owned();
+    let script = shim.join("rustdoc");
+    fs::write(&script, format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{real}' \"$@\"\n", log.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let linted = || fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| l.contains("--crate-name clean ")).count();
+
+    let (code, text) = rustdoc_in(&root, &["-p", "clean"], Some(&path));
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(linted(), 2, "the two lint sets, once each");
+    let lib = root.join("crates/clean/src/lib.rs");
+    let source = fs::read_to_string(&lib).unwrap();
+
+    // The same bytes, a new mtime: cargo documents the crate again, and one-unit answers from the record.
+    fs::write(&lib, &source).unwrap();
+    let (code, text) = rustdoc_in(&root, &["-p", "clean"], Some(&path));
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(linted(), 2, "the record held: {text}");
+
+    // Other bytes with an error in them: linted, and it fails.
+    fs::write(&lib, format!("{source}\n/// See [`nothing`].\nfn h() {{}}\n")).unwrap();
+    let (code, text) = rustdoc_in(&root, &["-p", "clean"], Some(&path));
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(linted(), 4);
+
+    // Put back, it passes again, and the failure was never recorded as a pass.
+    fs::write(&lib, &source).unwrap();
+    let (code, text) = rustdoc_in(&root, &["-p", "clean"], Some(&path));
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(linted(), 4, "the first record still holds");
+}
+
+/// With a base, the crates are the ones `affected` names: the changed one and the ones that use it, not the rest.
+#[test]
+fn rustdoc_documents_the_changed_crates_and_their_dependents_only() {
+    let ws = Ws::new("rustdoc");
+    ws.write("base/src/lib.rs", "/// See [`nothing`].\npub fn answer() -> u32 {\n    42\n}\n");
+    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("error: could not document `base`"), "{text}");
+    ws.write("base/src/lib.rs", "/// Fine.\npub fn answer() -> u32 {\n    42\n}\n");
+    let (code, text) = ws.one_unit(".", &["rustdoc", "main"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+    for documented in ["base", "app"] {
+        assert!(text.contains(&format!("Documenting {documented} ")), "{documented} in {text}");
+    }
+    assert!(!text.contains("Documenting lone "), "{text}");
+    let (code, text) = ws.one_unit(".", &["rustdoc"], &[]);
+    assert_eq!(code, Some(2), "a base or a crate is needed: {text}");
+}

@@ -10,6 +10,7 @@ mod proc;
 mod range;
 mod repo;
 mod run;
+mod rustdoc;
 mod stress;
 mod unit;
 
@@ -106,6 +107,24 @@ enum Cmd {
         #[arg(last = true)]
         cargo: Vec<OsString>,
     },
+    /// Lint the docs of the crates a change reaches (the changed ones and the ones that use them), or of the `--package`s:
+    /// a broken link or invalid HTML fails, as in `cargo doc`, but nothing is rendered and no crate waits for another's
+    /// lock on `target/doc`. Each crate is linted as cargo asks and again with `--document-private-items`, and a crate that
+    /// passed isn't linted again until what it reads changes.
+    Rustdoc {
+        /// A commit, branch or tag; the change is everything since its merge base with HEAD, and the working tree.
+        #[arg(required_unless_present = "package", conflicts_with = "package")]
+        base: Option<String>,
+        /// Lint these crates, whatever changed. Repeatable.
+        #[arg(long, short, value_name = "CRATE")]
+        package: Vec<String>,
+        /// As for `affected`: a path that can't affect any crate. Repeatable.
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new(), requires = "base")]
+        ignore: Vec<String>,
+        /// More arguments for cargo, such as `--target aarch64-apple-darwin` or `--no-default-features`.
+        #[arg(last = true)]
+        cargo: Vec<OsString>,
+    },
     /// Type-check one crate with one feature and no default features.
     Feature {
         package: String,
@@ -197,6 +216,10 @@ impl FromStr for Source {
 }
 
 fn main() -> ExitCode {
+    // cargo runs this binary as `rustdoc` for `one-unit rustdoc`: before the command line is read as ours.
+    if let Some(code) = rustdoc::wrapper() {
+        return ExitCode::from(code);
+    }
     let start = Instant::now();
     match run(Cli::parse().command) {
         Ok(Answered::Verdict(verdict, what)) => {
@@ -265,6 +288,23 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
             let mut cmd = cargo();
             cmd.args(["doc", "--no-deps", "-p", &package]).args(extra).env("RUSTDOCFLAGS", "-D warnings");
             Ok((check(cmd, &package)?, format!("doc {package}")).into())
+        }
+        Cmd::Rustdoc { base, package, ignore, cargo: extra } => {
+            let crates = match &base {
+                Some(base) => reached(base, &ignore)?,
+                None => package,
+            };
+            let what = format!("rustdoc {}", crates.join(", "));
+            if rustdoc::run(&crates, &extra)? {
+                return Ok((Verdict::Passed, what).into());
+            }
+            // Cargo that never got to document is not a crate that failed.
+            for package in &crates {
+                if !cargo().args(["pkgid", "-p", package]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
+                    return Ok((Verdict::Unknown("no such crate, or the workspace doesn't load"), what).into());
+                }
+            }
+            Ok((Verdict::Failed, what).into())
         }
         Cmd::Feature { package, feature, cargo: extra } => {
             let mut cmd = cargo();
@@ -611,6 +651,24 @@ fn recheck(
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
+/// The crates a change since `base` reaches: the ones with a changed file and the ones that use them, as `affected` finds
+/// them, by the names `-p` takes.
+fn reached(base: &str, ignore: &[String]) -> anyhow::Result<Vec<String>> {
+    let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
+    // First: resolving can rewrite `Cargo.lock`, which is then a change.
+    let workspace = repo::workspace(&top, false)?;
+    let (root, nodes) = (&workspace.root, &workspace.nodes);
+    let merge_base = repo::merge_base(&top, base)?;
+    let files = repo::changed_files(&top, &merge_base)?;
+    anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+    let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
+    let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
+    let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
+    let crates: Vec<String> = plan.changed.iter().chain(&plan.dependents).map(|k| k.id.clone()).collect();
+    anyhow::ensure!(!crates.is_empty(), "can't tell, no changed file belongs to a crate");
+    Ok(crates)
+}
+
 fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
     let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
     // First: resolving can rewrite `Cargo.lock`, which is then a change.

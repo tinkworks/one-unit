@@ -37,6 +37,7 @@ cargo nextest list -T oneline | one-unit test -         # a list, one `unit name
 one-unit test rb::e2e serves_http --range v1.2..main    # the commit that broke it
 one-unit clippy rb-core                                 # every target, warnings fail
 one-unit doc rb-core                                    # broken links fail
+one-unit rustdoc origin/main                            # the doc lints of what a change reaches, nothing rendered
 one-unit feature rb-db postgres                         # one feature, no default features
 one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
