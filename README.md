@@ -330,7 +330,10 @@ their own code that can differ, a target-specific dependency, a build script tha
 Swift or C that tests a platform macro, or a crate that uses one of those. It is a token scan, not a compiler, so it
 answers wider, never narrower: a file it can't place in the module tree counts. `source` gives
 `one_unit::platforms::Source::read(path, text)` of a file, which depends on the text alone: keep it by blob id and only
-changed files are read again.
+changed files are read again. `one_unit::platforms::tests(...)`, with the same arguments, answers for each of those
+crates the tests that can differ, as a [nextest filterset](https://nexte.st/docs/filtersets/) term: the tests under the
+modules whose files differ and the test or bin targets with such a file, or `package(=name)` when the reason goes
+beyond the crate's own Rust files.
 
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.
