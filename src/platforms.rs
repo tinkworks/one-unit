@@ -702,8 +702,8 @@ fn mod_decls(code: &[u8], attrs: &BTreeMap<usize, Vec<String>>) -> Vec<Mod> {
             continue;
         }
         let name_at = skip_space(code, found + 3);
-        let name = ident(code, name_at);
-        if name.is_empty() || code.get(skip_space(code, name_at + name.len())) != Some(&b';') {
+        let (name, len) = mod_name(code, name_at);
+        if name.is_empty() || code.get(skip_space(code, name_at + len)) != Some(&b';') {
             continue;
         }
         let mut module = Mod { name: name.to_owned(), ..Mod::default() };
@@ -759,8 +759,8 @@ fn mod_lines(text: &str) -> Vec<Mod> {
             continue;
         }
         let rest = text[at + 4..].trim_start();
-        let name = ident(rest.as_bytes(), 0);
-        if name.is_empty() || !rest[name.len()..].trim_start().starts_with(';') {
+        let (name, len) = mod_name(rest.as_bytes(), 0);
+        if name.is_empty() || !rest[len..].trim_start().starts_with(';') {
             continue;
         }
         let mut path = None;
@@ -782,6 +782,18 @@ fn is_ident(b: u8) -> bool {
 }
 
 /// The identifier at `at`, or `""`.
+/// A module's name at `at`, a raw identifier (`r#type`) without its prefix, and how many bytes it takes.
+fn mod_name(bytes: &[u8], at: usize) -> (&str, usize) {
+    let name = ident(bytes, at);
+    if name == "r" && bytes.get(at + 1) == Some(&b'#') {
+        let raw = ident(bytes, at + 2);
+        if !raw.is_empty() {
+            return (raw, raw.len() + 2);
+        }
+    }
+    (name, name.len())
+}
+
 fn ident(bytes: &[u8], at: usize) -> &str {
     let end = bytes[at.min(bytes.len())..].iter().position(|&b| !is_ident(b)).map_or(bytes.len(), |n| at + n);
     std::str::from_utf8(&bytes[at.min(end)..end]).unwrap_or("")
@@ -1233,5 +1245,12 @@ version = "0.1.0"
         assert_eq!(filters(&crates(manifest), &test)["core"], "binary_id(=core::it)");
         let nameless = "[package]\nname = \"core\"\n[[test]]\npath = \"it/main.rs\"\n";
         assert_eq!(filters(&crates(nameless), &test)["core"], "package(=core)", "a target it can't name");
+    }
+
+    #[test]
+    fn a_raw_identifier_module_is_named_without_its_prefix() {
+        let files =
+            [("crates/plain/src/lib.rs", "mod r#type;\n"), ("crates/plain/src/type.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n")];
+        assert_eq!(filters(&crates(PLAIN), &files)["plain"], "(binary_id(=plain) & test(/^(?:type)(?:::|$)/))");
     }
 }
