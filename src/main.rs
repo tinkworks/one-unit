@@ -752,18 +752,13 @@ fn blind(why: &anyhow::Error) -> String {
 /// The doc lints of `package`s, or of the crates a change since `base` reaches: the changed ones and the ones that use them, as
 /// `affected` finds them. When it may pass is in `rustdoc`.
 fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra: &[OsString]) -> anyhow::Result<(Verdict, String)> {
-    let change = match base {
-        Some(base) => {
-            // A feature or a platform that cargo is asked for can make a crate a dependent. Any feature counts as all of them.
-            let given: Vec<String> = extra.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-            let features = given.iter().any(|arg| arg == "--all-features" || arg.starts_with("--features") || arg.starts_with("-F"));
-            let mut platforms: Vec<String> = given.iter().filter_map(|arg| arg.strip_prefix("--target=")).map(str::to_owned).collect();
-            platforms.extend(given.windows(2).filter(|two| two[0] == "--target").map(|two| two[1].clone()));
-            platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
-            Some(Change::since(base, ignore, features, &platforms)?)
-        }
-        None => None,
-    };
+    // A feature or a platform that cargo is asked for can make a crate a dependent. Any feature counts as all of them.
+    let given: Vec<String> = extra.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let features = given.iter().any(|arg| arg == "--all-features" || arg.starts_with("--features") || arg.starts_with("-F"));
+    let mut platforms: Vec<String> = given.iter().filter_map(|arg| arg.strip_prefix("--target=")).map(str::to_owned).collect();
+    platforms.extend(given.windows(2).filter(|two| two[0] == "--target").map(|two| two[1].clone()));
+    platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
+    let change = base.map(|base| Change::since(base, ignore, features, &platforms)).transpose()?;
     let crates = match &change {
         Some(Change { plan, .. }) => [&plan.changed[..], &plan.dependents].concat(),
         // As `-p` takes it, until cargo has read the workspace.
@@ -787,7 +782,18 @@ fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra:
         (Ok(false), _) => return Ok((Verdict::Failed, what)),
         (Err(why), _) => vec![why],
         (Ok(true), None) => Vec::new(),
-        (Ok(true), Some(change)) => change.undocumented(&crates, &documents, &reports)?,
+        (Ok(true), Some(change)) => {
+            let mut reasons = change.undocumented(&crates, &documents, &reports)?;
+            // From `build.target` in a configuration file.
+            let known = |triple: &String| *triple == change.workspace.host || platforms.contains(triple);
+            let others: BTreeSet<&str> =
+                reports.iter().filter_map(|r| r.triple.as_ref()).filter(|t| !known(t)).map(String::as_str).collect();
+            if !others.is_empty() {
+                let others = others.into_iter().collect::<Vec<_>>().join(", ");
+                reasons.push(format!("cargo documents for {others}, where other crates can be dependents (name it with -- --target)"));
+            }
+            reasons
+        }
     };
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({what})", reasons.join("; "));
     Ok((Verdict::Passed, what))

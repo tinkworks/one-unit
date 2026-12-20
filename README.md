@@ -343,7 +343,8 @@ reaches: those [`affected`](#affected) would lint. `-p <crate>` (repeatable) nam
 waits for the lock on `target/doc`. Each crate is linted as cargo asks and again with `--document-private-items`.
 
 It passes only if every documented target of every such crate was linted in this run, or has a record: an earlier pass by the same
-rustdoc, with the same flags and features, over the same bytes of every file it read. Everything else is 125 with its reason:
+rustdoc, with the same flags, features and toolchain variables (`RUSTC_BOOTSTRAP` and the like), over the same bytes of every file
+it read. A library and a binary that share a file, or two `--target`s, each need their own. Everything else is 125 with its reason:
 
 - a changed file that no crate it linted covers, as with `affected`: one in no crate (`--ignore` and the
   [lists](#lists-in-cargotoml) apply), a workspace-wide file, a source file that no documented crate read, because its `mod` is
@@ -354,6 +355,8 @@ rustdoc, with the same flags and features, over the same bytes of every file it 
 - a crate below that doesn't compile. One that fails its own lints is 1, whatever else can't be told.
 - features that the change turned on or off for a crate it didn't lint.
 - files that changed while they were read, twice in a row.
+- with a base, a `build.target` in a configuration file that isn't this machine: name it with `-- --target`, so that the graph has it.
+- `RUST_TARGET_PATH`, and a crate that reads `RUSTC_BOOTSTRAP` itself.
 
 Limits:
 
@@ -366,7 +369,7 @@ Limits:
   manifest can name one.
 - An included file that changed in the 3 seconds before a pass is linted twice, as nothing says which bytes were read.
 - The records are in `one-unit-rustdoc` in your target directory, one small file for each crate and set of flags. `cargo clean`
-  removes them. The next `cargo doc` renders the linted crates again; until then their pages stay.
+  removes them, and the directory of a run that was killed. The next `cargo doc` renders the linted crates again; until then their pages stay.
 
 Twelve crates of 200 documented items that use clap, Apple M3 Max busy with other builds (load 27 to 38), 20 December 2026, release
 build, medians of 7 runs of `one-unit rustdoc -p <each>`: 0.46 s when nothing changed, 0.51 s after an edit to one of them. The first

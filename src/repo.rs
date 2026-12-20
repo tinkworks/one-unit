@@ -112,11 +112,25 @@ pub(crate) struct Documentable {
     /// Canonical, as every path here but those in `reads`, which are from this one.
     pub(crate) dir: PathBuf,
     pub(crate) reads: Vec<String>,
-    /// What `cargo doc` documents by default: what to call it, and its root file. It leaves out a binary with its library's
-    /// name. One whose required features are off is among them.
-    pub(crate) targets: Vec<(String, PathBuf)>,
+    /// What `cargo doc` documents by default. It leaves out a binary with its library's name. One whose required features are
+    /// off is among them.
+    pub(crate) targets: Vec<Target>,
     /// The root files of its tests, benches, examples and build script, if they aren't documented.
     pub(crate) others: Vec<PathBuf>,
+}
+
+/// A target that `cargo doc` documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// What to call it, such as `bin tool`.
+    pub(crate) label: String,
+    /// As rustdoc is told it: with `_` for `-`.
+    pub(crate) crate_name: String,
+    /// A program, so a binary or an example, and not some kind of library.
+    pub(crate) program: bool,
+    /// A proc macro, which is built for this machine whatever `--target` says.
+    pub(crate) host_only: bool,
+    pub(crate) src: PathBuf,
 }
 
 impl Documentable {
@@ -127,7 +141,7 @@ impl Documentable {
         // A build script is in the package's own directory, where everything is.
         let beside = |root: &&PathBuf| root.parent() != Some(&*self.dir) && below(root);
         let other = self.others.iter().any(|root| root == file) || self.others.iter().any(|root| beside(&root));
-        let documented = self.targets.iter().any(|(_, root)| root == file || (below(root) && !self.others.iter().any(|o| o == file)));
+        let documented = self.targets.iter().any(|t| t.src == file || (below(&t.src) && !self.others.iter().any(|o| o == file)));
         other && !documented && !file.file_name().is_some_and(|name| named.contains(&*name.to_string_lossy()))
     }
 }
@@ -152,7 +166,13 @@ pub(crate) fn documents() -> anyhow::Result<Documents> {
             let src = src.canonicalize().unwrap_or(src);
             if target["doc"] == true && !hidden(target) {
                 let kind = if is_lib(target) { "lib" } else { target["kind"][0].as_str().unwrap_or_default() };
-                targets.push((format!("{kind} {}", text(target, "name")?), src));
+                targets.push(Target {
+                    label: format!("{kind} {}", text(target, "name")?),
+                    crate_name: crate_name(target),
+                    program: target["crate_types"][0] == "bin",
+                    host_only: target["kind"][0] == "proc-macro",
+                    src,
+                });
             } else if !is_bin(target) && !is_lib(target) {
                 others.push(src);
             }
@@ -595,7 +615,7 @@ pub(crate) struct Workspace {
     ignore: Vec<String>,
     /// The list of each package that has one, by index and from its directory.
     reads: Vec<(usize, Vec<String>)>,
-    host: String,
+    pub(crate) host: String,
     pub(crate) all_features: bool,
 }
 

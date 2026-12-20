@@ -38,10 +38,39 @@
 //!   such as `include_str!` read is hashed only when the dep-info is written, so such a file also has to be older than the pass,
 //!   by its ctime, which nobody can set back, with [`SETTLED`] for a clock that counts in seconds. If it isn't, the
 //!   crate is linted once more, with the file's hash taken before.
-//! - **No more than `cargo doc` would pass.** The output needs `RUSTC_BOOTSTRAP`, which would also let `#![feature]` through on a
-//!   stable toolchain, so no feature is allowed there.
+//! - **No more than `cargo doc` would pass.** The output needs `RUSTC_BOOTSTRAP=1`, which would also let `#![feature]` through
+//!   where rustc wouldn't, so there no feature is allowed ([`allows_features`]).
+//! - **A report is one target's.** It counts for the package, the crate's name, its kind (a program or a library), the root file and
+//!   the `--target` it was made for: two targets can share a file. Every report of a target must have passed, for each `--target`.
 //!
-//! What it can't see: a file that a macro reads without telling rustc, unless `reads` names it (cargo can't see it either), and a
+//! # The environment
+//!
+//! What the toolchain reads (from the names in the binaries of 1.100.1 and cargo's documentation), and what becomes of it. The
+//! wrapper sees what cargo gives it, so `[env]` in cargo's configuration is in this too.
+//!
+//! - **In the record's key** ([`in_key`]), set or not, because rustc, rustdoc or a macro can act on it and nothing in the dep-info
+//!   says so:
+//!   - every `RUST*`: `RUSTC_BOOTSTRAP`, `RUSTC_FORCE_RUSTC_VERSION`, `RUSTC_OVERRIDE_VERSION_STRING`, `RUST_MIN_STACK`,
+//!     `RUSTUP_TOOLCHAIN`, `RUSTFLAGS`, the logs, and what a later version adds;
+//!   - every `CARGO*`: the `CARGO_PKG_*` and other variables of the crate, profiles, configuration;
+//!   - `SOURCE_DATE_EPOCH`, `SDKROOT` and every `*_DEPLOYMENT_TARGET`.
+//! - **Out of the key**: `CARGO_MAKEFLAGS` (the job server's file descriptors), `RUST_RECURSION_COUNT` (how deep rustup is),
+//!   `CARGO_TERM_*` (colors) and `*_TOKEN` (secrets, which change on their own).
+//! - **Ours for cargo, and the user's again for rustdoc**, for the key and for a macro that reads one ([`OURS`]): `RUSTDOC`,
+//!   `RUSTDOCFLAGS`, `CARGO_TARGET_DIR`, `CARGO_BUILD_BUILD_DIR`.
+//! - **Removed for cargo**, as it goes before `RUSTDOCFLAGS`: `CARGO_ENCODED_RUSTDOCFLAGS`. Rustdoc gets it back too.
+//! - **Not looked at by cargo then**, as those go first: `CARGO_BUILD_RUSTDOC`, `CARGO_BUILD_RUSTDOCFLAGS`,
+//!   `CARGO_TARGET_<triple>_RUSTDOCFLAGS`, `CARGO_BUILD_TARGET_DIR`.
+//! - **Cargo's alone, and in what it passes on**: the other `CARGO_*`, `RUSTC` and the wrappers reach rustdoc as arguments or as
+//!   other bytes of the crates it is given. `CARGO_BUILD_TARGET` also widens the graph, as `--target` does; a `build.target` that the
+//!   graph wasn't asked for is 125.
+//! - **125**: `RUST_TARGET_PATH`, where rustc looks for target specifications that nothing lists, and a crate that reads
+//!   `RUSTC_BOOTSTRAP` itself, unless it is `1` as in the passes. A specification given as `--target <file>.json` is in the key by
+//!   its bytes.
+//! - **Any other variable** is in the record if the crate reads it with `env!` or `option_env!`. One that a macro reads without
+//!   telling rustc isn't, as with files. `PATH`, `TMPDIR`, the locale and the terminal change no lint.
+//!
+//! What it can't see: a file or variable that a macro reads without telling rustc, unless `reads` names it (cargo can't see it either), and a
 //! whole directory swapped for another while a file in it is read by `include_str!`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +84,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context;
 use serde_json::Value;
 
-use crate::repo::{Documentable, Documents};
+use crate::repo::{Documentable, Documents, Target};
 use crate::sha256;
 
 /// The environment variable that makes `one-unit` act as `rustdoc` for cargo, set only on the cargo it starts. It names the
@@ -66,7 +95,13 @@ pub(crate) const WRAP_ENV: &str = "ONE_UNIT_RUSTDOC_WRAPPER";
 const RUN_CFG: &str = "one_unit_run";
 
 /// Bumped when what a record means changes, so older ones are never read.
-const RECORD_VERSION: &str = "2";
+const RECORD_VERSION: &str = "3";
+
+/// The variables that are different for the cargo this starts than for its user.
+const OURS: [&str; 5] = ["RUSTDOC", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"];
+
+/// The environment of the real rustdoc: what cargo gave the wrapper, with the user's own values of [`OURS`].
+type Environment = BTreeMap<OsString, OsString>;
 
 /// How long before a pass a file must have been left alone to count as not touched since: more than the second that some file
 /// systems count in.
@@ -75,14 +110,19 @@ const SETTLED: Duration = Duration::from_secs(3);
 /// What one documented target came to. A wrapper that can't even say this leaves no report, and fails.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Report {
-    /// The target's root file, canonical.
+    /// The package's directory and the target's root file, canonical.
+    pub(crate) package: PathBuf,
     pub(crate) src: PathBuf,
+    pub(crate) crate_name: String,
+    pub(crate) program: bool,
+    /// What `--target` said, if anything.
+    pub(crate) triple: Option<String>,
     pub(crate) outcome: Outcome,
     /// Every file rustdoc read for it, absolute. Empty unless it passed.
     pub(crate) read: Vec<PathBuf>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Passed,
     Failed,
@@ -90,7 +130,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const fn name(&self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::Failed => "failed",
@@ -117,7 +157,12 @@ pub(crate) fn run(packages: &[String], extra: &[OsString], documents: &Documents
     std::fs::create_dir_all(&dir.0).with_context(|| format!("can't tell, can't create {}", dir.0.display()))?;
     let reads: BTreeMap<String, &Vec<String>> =
         documents.packages.iter().filter(|p| !p.reads.is_empty()).map(|p| (p.dir.display().to_string(), &p.reads)).collect();
-    let told = serde_json::json!({ "rustdoc": std::env::var("RUSTDOC").ok(), "reads": reads });
+    let mut environment = BTreeMap::new();
+    for name in OURS {
+        let value = std::env::var_os(name).map(OsString::into_string);
+        environment.insert(name, value.transpose().map_err(|_| anyhow::anyhow!("can't tell, {name} isn't UTF-8"))?);
+    }
+    let told = serde_json::json!({ "environment": environment, "reads": reads });
     std::fs::write(dir.0.join("run.json"), told.to_string()).context("can't tell, can't write to the target directory")?;
 
     let mut cmd = crate::cargo();
@@ -151,16 +196,28 @@ pub(crate) fn verdict(cargo_passed: bool, reports: &[Report], packages: &[&Docum
     if !cargo_passed {
         return Err("cargo failed, and not on a doc lint: see above".to_owned());
     }
+    // Every `--target` that cargo was given, by argument, variable or configuration.
+    let host_only = |r: &&Report| packages.iter().any(|p| p.targets.iter().any(|t| t.host_only && r.is_of(p, t)));
+    let triples: BTreeSet<Option<&str>> = reports.iter().filter(|r| !host_only(r)).map(|r| r.triple.as_deref()).collect();
     let mut reasons = Vec::new();
     for package in packages {
         if package.targets.is_empty() {
             reasons.push(format!("cargo documents nothing of {}", package.name));
         }
-        for (name, src) in &package.targets {
-            match reports.iter().find(|r| r.src == *src).map(|r| &r.outcome) {
-                Some(Outcome::Passed) => {}
-                Some(_) => reasons.push(format!("files of {name} changed while it was linted")),
-                None => reasons.push(format!("cargo didn't document {name} of {} (a feature it requires is off?)", package.name)),
+        for target in &package.targets {
+            let label = &target.label;
+            let of_it: Vec<&Report> = reports.iter().filter(|r| r.is_of(package, target)).collect();
+            // A binary and an example can be alike in all that a report has, and then there are two.
+            let alike = package
+                .targets
+                .iter()
+                .filter(|t| Target { label: String::new(), ..(*t).clone() } == Target { label: String::new(), ..target.clone() });
+            let alike = alike.count();
+            let wanted = if target.host_only { of_it.iter().map(|r| r.triple.as_deref()).collect() } else { triples.clone() };
+            if of_it.is_empty() || wanted.iter().any(|triple| of_it.iter().filter(|r| r.triple.as_deref() == *triple).count() < alike) {
+                reasons.push(format!("cargo didn't document {label} of {} (a feature it requires is off?)", package.name));
+            } else if of_it.iter().any(|r| r.outcome != Outcome::Passed) {
+                reasons.push(format!("files of {label} changed while it was linted"));
             }
         }
     }
@@ -168,15 +225,35 @@ pub(crate) fn verdict(cargo_passed: bool, reports: &[Report], packages: &[&Docum
 }
 
 impl Report {
+    fn is_of(&self, package: &Documentable, target: &Target) -> bool {
+        self.package == package.dir && self.src == target.src && self.crate_name == target.crate_name && self.program == target.program
+    }
+
     fn read(text: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(text).ok()?;
-        let outcome = [Outcome::Passed, Outcome::Failed, Outcome::Unsettled].into_iter().find(|o| value["outcome"] == o.name())?;
-        let read = value["read"].as_array()?.iter().map(|f| f.as_str().map(PathBuf::from)).collect::<Option<_>>()?;
-        Some(Self { src: value["src"].as_str()?.into(), outcome, read })
+        let text = |key: &str| value[key].as_str().map(str::to_owned);
+        Some(Self {
+            package: text("package")?.into(),
+            src: text("src")?.into(),
+            crate_name: text("crate")?,
+            program: value["program"].as_bool()?,
+            triple: text("triple"),
+            outcome: [Outcome::Passed, Outcome::Failed, Outcome::Unsettled].into_iter().find(|o| value["outcome"] == o.name())?,
+            read: value["read"].as_array()?.iter().map(|f| f.as_str().map(PathBuf::from)).collect::<Option<_>>()?,
+        })
     }
 
     fn text(&self) -> String {
-        serde_json::json!({ "src": self.src, "outcome": self.outcome.name(), "read": self.read }).to_string()
+        serde_json::json!({
+            "package": self.package,
+            "src": self.src,
+            "crate": self.crate_name,
+            "program": self.program,
+            "triple": self.triple,
+            "outcome": self.outcome.name(),
+            "read": self.read,
+        })
+        .to_string()
     }
 }
 
@@ -185,13 +262,13 @@ pub(crate) fn wrapper() -> Option<u8> {
     let run = PathBuf::from(std::env::var_os(WRAP_ENV)?);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let code = told(&run).and_then(|told| {
-        let rustdoc = told["rustdoc"].as_str().unwrap_or("rustdoc");
+        let env = &environment(std::env::vars_os(), &told);
         if args.iter().any(|a| a == "--crate-name") {
             let text = args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-            return wrap(rustdoc, &text.context("an argument for rustdoc isn't UTF-8")?, &run, &told);
+            return wrap(env, &text.context("an argument for rustdoc isn't UTF-8")?, &run, &told);
         }
         // `rustdoc -vV`, and anything this doesn't know: the real one, as it was asked.
-        Ok(real(rustdoc, &args).status().context("start rustdoc")?.code().unwrap_or(2))
+        Ok(real(env, &args).status().context("start rustdoc")?.code().unwrap_or(2))
     });
     Some(match code {
         Ok(code) => u8::try_from(code).unwrap_or(1),
@@ -207,11 +284,39 @@ fn told(run: &Path) -> anyhow::Result<Value> {
     serde_json::from_str(&text).context("can't read what the run is")
 }
 
-/// The real rustdoc, without this wrapper's variable so nothing it starts is a wrapper too.
-fn real(rustdoc: &str, args: &[OsString]) -> Command {
-    let mut cmd = Command::new(rustdoc);
-    cmd.args(args).env_remove(WRAP_ENV).stdin(Stdio::null());
+/// `vars` without this wrapper's, so nothing that rustdoc starts is a wrapper too, and with the user's own [`OURS`].
+fn environment(vars: impl Iterator<Item = (OsString, OsString)>, told: &Value) -> Environment {
+    let mut env: Environment = vars.filter(|(name, _)| name != WRAP_ENV && !OURS.iter().any(|ours| name == ours)).collect();
+    env.extend(OURS.iter().filter_map(|name| Some(((*name).into(), told["environment"][*name].as_str()?.into()))));
+    env
+}
+
+fn value<'a>(env: &'a Environment, name: &str) -> Option<&'a OsString> {
+    env.get(std::ffi::OsStr::new(name))
+}
+
+/// The real rustdoc, in `env`.
+fn real(env: &Environment, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(value(env, "RUSTDOC").map_or_else(|| "rustdoc".into(), Clone::clone));
+    cmd.args(args).env_clear().envs(env).stdin(Stdio::null());
     cmd
+}
+
+/// Whether a variable is in a record's key: the list is in this module's docs.
+fn in_key(name: &str) -> bool {
+    let alone = ["CARGO_MAKEFLAGS", "RUST_RECURSION_COUNT"].contains(&name) || name.starts_with("CARGO_TERM_") || name.ends_with("_TOKEN");
+    let read = ["RUST", "CARGO"].iter().any(|start| name.starts_with(start)) || name.ends_with("_DEPLOYMENT_TARGET");
+    !alone && (read || ["SOURCE_DATE_EPOCH", "SDKROOT"].contains(&name))
+}
+
+/// Whether rustc lets `#![feature]` through in this crate, by its `-vV` and `RUSTC_BOOTSTRAP`: `1` or the crate's name in a list
+/// allows it, `-1` forbids it, and with anything else it is the toolchain's to say.
+fn allows_features(version: &str, bootstrap: Option<&str>, crate_name: &str) -> bool {
+    match bootstrap {
+        Some(value) if value == "1" || value.split(',').any(|name| name == crate_name) => true,
+        Some("-1") => false,
+        _ => ["-nightly", "-dev"].iter().any(|channel| version.lines().next().is_some_and(|line| line.contains(channel))),
+    }
 }
 
 /// How one `rustdoc` ended.
@@ -222,25 +327,35 @@ struct Pass {
 }
 
 /// One crate: its lints in both sets, or the record that it passed. Reports which.
-fn wrap(rustdoc: &str, args: &[String], run: &Path, told: &Value) -> anyhow::Result<i32> {
+fn wrap(env: &Environment, args: &[String], run: &Path, told: &Value) -> anyhow::Result<i32> {
     let args = &without_run(args);
-    let version = real(rustdoc, &["-vV".into()]).output().context("start rustdoc")?;
+    let version = real(env, &["-vV".into()]).output().context("start rustdoc")?;
     anyhow::ensure!(version.status.success(), "rustdoc doesn't say its version");
     let version = String::from_utf8_lossy(&version.stdout);
-    let key = key(args, &version);
+    anyhow::ensure!(value(env, "RUST_TARGET_PATH").is_none(), "RUST_TARGET_PATH is set, and what rustc reads there can't be told");
+    let key = key(args, &version, env);
     // Beside the run, so that `cargo clean` takes the records with it.
     let cache = run.parent().context("the run has no directory")?;
 
     let root = root_file(args).context("cargo named no file to document")?;
     let src = Path::new(root).canonicalize().with_context(|| format!("can't find {root}"))?;
     let here = std::env::current_dir().context("no current directory")?;
-    let report = |outcome: Outcome, files: &[String]| {
-        let report = Report { src: src.clone(), outcome, read: files.iter().map(|f| here.join(f)).collect() };
-        std::fs::write(run.join(format!("{key}.report")), report.text()).context("can't write the report")
-    };
     let package = std::env::var("CARGO_MANIFEST_DIR").context("cargo named no package")?;
     // As the run wrote it: canonical.
     let package = Path::new(&package).canonicalize().context("can't find the package")?;
+    let crate_name = given(args, "--crate-name").next().context("cargo named no crate")?;
+    let report = |outcome: Outcome, files: &[String]| {
+        let report = Report {
+            package: package.clone(),
+            src: src.clone(),
+            crate_name: crate_name.to_owned(),
+            program: given(args, "--crate-type").any(|kind| kind == "bin"),
+            triple: given(args, "--target").next().map(str::to_owned),
+            outcome,
+            read: files.iter().map(|f| here.join(f)).collect(),
+        };
+        std::fs::write(run.join(format!("{key}.report")), report.text()).context("can't write the report")
+    };
     let listed: Vec<PathBuf> = told["reads"][&*package.to_string_lossy()]
         .as_array()
         .map_or(&[][..], Vec::as_slice)
@@ -249,20 +364,19 @@ fn wrap(rustdoc: &str, args: &[String], run: &Path, told: &Value) -> anyhow::Res
         .collect();
 
     let record = cache.join(&key);
-    if let Some(files) = fresh(&record, &listed) {
+    if let Some(files) = fresh(&record, &listed, env) {
         report(Outcome::Passed, &files)?;
         return Ok(0);
     }
 
-    // rustc's own features need no permission on a toolchain that has them anyway.
-    let nightly = ["-nightly", "-dev"].iter().any(|channel| version.lines().next().is_some_and(|line| line.contains(channel)));
-    let stable = !nightly && std::env::var_os("RUSTC_BOOTSTRAP").is_none();
+    let bootstrap = value(env, "RUSTC_BOOTSTRAP").and_then(|value| value.to_str());
+    let stable = !allows_features(&version, bootstrap, crate_name);
     let mut before = None;
     // A second time for a file that may have changed while it was read: now what it held before is known.
     for _ in 0..2 {
         let listed_before = listing(&listed);
         let start = SystemTime::now();
-        let (passes, depfiles) = both(rustdoc, args, &run.join(&key), stable)?;
+        let (passes, depfiles) = both(env, args, &run.join(&key), stable)?;
         let passes: Vec<&Pass> = passes.iter().collect();
         let (stdout, stderr) = merge(&passes);
         let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
@@ -279,6 +393,8 @@ fn wrap(rustdoc: &str, args: &[String], run: &Path, told: &Value) -> anyhow::Res
         for depfile in &depfiles {
             seen.read(&std::fs::read_to_string(depfile).context("can't read rustdoc's dep-info")?);
         }
+        let reads_bootstrap = seen.env.contains_key("RUSTC_BOOTSTRAP") && bootstrap != Some("1");
+        anyhow::ensure!(!reads_bootstrap, "{crate_name} reads RUSTC_BOOTSTRAP, which is 1 here and not for cargo doc");
         let now = Disk::read(&seen, root);
         if seen.settled(&now, before.as_ref(), start) && listing(&listed) == listed_before {
             print!("{stdout}");
@@ -295,7 +411,7 @@ fn wrap(rustdoc: &str, args: &[String], run: &Path, told: &Value) -> anyhow::Res
 }
 
 /// Both passes at the same time, or one if cargo's arguments already ask for the private items, and the dep-info of each.
-fn both(rustdoc: &str, args: &[String], scratch: &Path, stable: bool) -> anyhow::Result<(Vec<Pass>, Vec<PathBuf>)> {
+fn both(env: &Environment, args: &[String], scratch: &Path, stable: bool) -> anyhow::Result<(Vec<Pass>, Vec<PathBuf>)> {
     let private = args.iter().any(|a| a == "--document-private-items");
     let kinds = if private { &[false][..] } else { &[false, true] };
     let passes = std::thread::scope(|scope| {
@@ -303,7 +419,7 @@ fn both(rustdoc: &str, args: &[String], scratch: &Path, stable: bool) -> anyhow:
             .iter()
             .map(|&private| {
                 let out = scratch.with_extension(if private { "private" } else { "plain" });
-                scope.spawn(move || one_pass(rustdoc, args, &out, private, stable))
+                scope.spawn(move || one_pass(env, args, &out, private, stable))
             })
             .collect();
         started.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a rustdoc thread panicked")))).collect::<Vec<_>>()
@@ -317,6 +433,14 @@ fn without_run(args: &[String]) -> Vec<String> {
     let ours = |arg: &String| arg.strip_prefix(RUN_CFG).is_some_and(|rest| rest.starts_with('='));
     let drop = |i: usize| ours(&args[i]) || (args[i] == "--cfg" && args.get(i + 1).is_some_and(ours));
     (0..args.len()).filter(|&i| !drop(i)).map(|i| args[i].clone()).collect()
+}
+
+/// The values given for a flag, as `--flag value` or `--flag=value`.
+fn given<'a>(args: &'a [String], flag: &str) -> impl Iterator<Item = &'a str> {
+    args.iter().enumerate().filter_map(move |(i, arg)| {
+        let rest = arg.strip_prefix(flag)?;
+        if rest.is_empty() { args.get(i + 1).map(String::as_str) } else { rest.strip_prefix('=') }
+    })
 }
 
 /// The target's root file: cargo puts it behind the crate's name.
@@ -359,10 +483,10 @@ fn depfile(out: &Path) -> PathBuf {
     name.into()
 }
 
-fn one_pass(rustdoc: &str, args: &[String], out: &Path, private: bool, stable: bool) -> anyhow::Result<(Pass, PathBuf)> {
+fn one_pass(env: &Environment, args: &[String], out: &Path, private: bool, stable: bool) -> anyhow::Result<(Pass, PathBuf)> {
     let given: Vec<OsString> = pass_args(args, out, private, stable).into_iter().map(OsString::from).collect();
     // Flags that aren't stable, on the stable toolchain the repository pins.
-    let ended = real(rustdoc, &given).env("RUSTC_BOOTSTRAP", "1").output().context("start rustdoc")?;
+    let ended = real(env, &given).env("RUSTC_BOOTSTRAP", "1").output().context("start rustdoc")?;
     // It can't hash an included file with a space in its name, and says so; `Seen` does without.
     let stderr = String::from_utf8_lossy(&ended.stderr);
     let stderr = stderr.lines().filter(|line| !line.contains("failed to compute checksum, omitting it from dep-info"));
@@ -465,9 +589,9 @@ fn hash_file(path: &Path) -> Option<String> {
 }
 
 /// The key of a crate's passing record: the toolchain and this version, rustdoc's arguments but where it writes and where
-/// it looks (`-o`, `-L`), and for each `--extern` the crate's name and the bytes of the file it names, since cargo's file
-/// names say which build it is, not what it holds.
-fn key(args: &[String], toolchain: &str) -> String {
+/// it looks (`-o`, `-L`), for each `--extern` the crate's name and the bytes of the file it names, since cargo's file
+/// names say which build it is, not what it holds, the bytes of a target's specification, and the environment's part.
+fn key(args: &[String], toolchain: &str, env: &Environment) -> String {
     let mut all = Vec::new();
     let mut part = |text: &str| {
         all.extend_from_slice(text.as_bytes());
@@ -476,6 +600,13 @@ fn key(args: &[String], toolchain: &str) -> String {
     part(RECORD_VERSION);
     part(env!("CARGO_PKG_VERSION"));
     part(toolchain);
+    for (name, value) in env.iter().filter(|(name, _)| in_key(&name.to_string_lossy())) {
+        part(&name.to_string_lossy());
+        part(&digest(value.as_encoded_bytes()));
+    }
+    for target in given(args, "--target").filter(|target| Path::new(target).extension().is_some_and(|e| e == "json")) {
+        part(&hash_file(Path::new(target)).unwrap_or_else(|| "missing".to_owned()));
+    }
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -543,8 +674,8 @@ impl Seen {
         for line in text.lines() {
             if let Some(var) = line.strip_prefix("# env-dep:") {
                 match var.split_once('=') {
-                    Some((name, value)) => self.env.insert(name.to_owned(), Value::from(value)),
-                    None => self.env.insert(var.to_owned(), Value::Null),
+                    Some((name, value)) => self.env.insert(unescaped(name), Value::from(unescaped(value))),
+                    None => self.env.insert(unescaped(var), Value::Null),
                 };
             } else if let Some(sum) = line.strip_prefix("# checksum:sha256=") {
                 if let [digest, _, file] = sum.splitn(3, ' ').collect::<Vec<_>>()[..] {
@@ -584,6 +715,24 @@ impl Seen {
         let place = |(file, there): (&String, &bool)| !there || before.is_some_and(|b| b.others.get(file) == Some(&true));
         !self.files.is_empty() && self.files.iter().all(same) && now.others.iter().all(place)
     }
+}
+
+/// A variable as it is, from how rustc writes it: with `\\n`, `\\r` and `\\\\` for a line end, a return and a backslash.
+fn unescaped(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut plain = String::with_capacity(text.len());
+    while let Some(c) = chars.next() {
+        plain.push(match c {
+            '\\' => match chars.next() {
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some(other) => other,
+                None => c,
+            },
+            c => c,
+        });
+    }
+    plain
 }
 
 /// Whether neither the file nor a link to it was written, replaced or given other times since a while before `start`.
@@ -649,11 +798,11 @@ fn write_record(path: &Path, seen: &Seen, now: &Disk, listed: &str) -> anyhow::R
 }
 
 /// The files the record names, if there is one and everything in it is as it was.
-fn fresh(path: &Path, listed: &[PathBuf]) -> Option<Vec<String>> {
+fn fresh(path: &Path, listed: &[PathBuf], env: &Environment) -> Option<Vec<String>> {
     let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let files = record["files"].as_object()?;
     let same = |(file, digest): (&String, &Value)| std::fs::read(file).is_ok_and(|bytes| *digest == *sha256::hex(&bytes));
-    let set = |(name, value): (&String, &Value)| std::env::var_os(name) == value.as_str().map(OsString::from);
+    let set = |(name, held): (&String, &Value)| value(env, name) == held.as_str().map(OsString::from).as_ref();
     let holds = !files.is_empty()
         && record["absent"].as_array()?.iter().all(|f| f.as_str().is_some_and(|f| Path::new(f).symlink_metadata().is_err()))
         && record["env"].as_object()?.iter().all(set)
@@ -748,14 +897,79 @@ mod tests {
         let args = |out: &str, deps: &str| -> Vec<String> {
             ["--crate-name", "a", "-o", out, "-L", deps, "--extern", "b=/t/deps/libb.rmeta", "--cfg", "x"].map(str::to_owned).to_vec()
         };
-        let base = key(&args("/t/doc", "dependency=/t/deps"), "rustdoc 1");
-        assert_eq!(base, key(&args("/u/doc", "dependency=/u/deps"), "rustdoc 1"));
-        assert_ne!(base, key(&args("/t/doc", "dependency=/t/deps"), "rustdoc 2"), "the toolchain");
+        let base = key(&args("/t/doc", "dependency=/t/deps"), "rustdoc 1", &Environment::new());
+        assert_eq!(base, key(&args("/u/doc", "dependency=/u/deps"), "rustdoc 1", &Environment::new()));
+        assert_ne!(base, key(&args("/t/doc", "dependency=/t/deps"), "rustdoc 2", &Environment::new()), "the toolchain");
         let mut cfg = args("/t/doc", "dependency=/t/deps");
         cfg.pop();
         cfg.push("y".to_owned());
-        assert_ne!(base, key(&cfg, "rustdoc 1"), "a flag");
+        assert_ne!(base, key(&cfg, "rustdoc 1", &Environment::new()), "a flag");
         // What a dependency holds, and a record's life, are `tests/cli.rs`'s: they need files.
+    }
+
+    #[test]
+    fn the_key_has_what_the_toolchain_reads_from_the_environment() {
+        let args = ["--crate-name", "a"].map(str::to_owned);
+        let key = |name: &str, value: &str| key(&args, "rustdoc 1", &Environment::from([(name.into(), value.into())]));
+        let none = key("HOME", "/h");
+        for name in [
+            "RUSTC_BOOTSTRAP",
+            "RUSTC_FORCE_RUSTC_VERSION",
+            "RUST_NEW",
+            "CARGO_PKG_VERSION",
+            "SOURCE_DATE_EPOCH",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+        ] {
+            assert_ne!(key(name, ""), none, "{name} is set");
+            assert_ne!(key(name, "1"), key(name, "2"), "{name}");
+        }
+        for name in ["CARGO_MAKEFLAGS", "RUST_RECURSION_COUNT", "CARGO_TERM_COLOR", "CARGO_REGISTRY_TOKEN", "PATH"] {
+            assert_eq!(key(name, "1"), none, "{name}");
+        }
+    }
+
+    #[test]
+    fn rustdoc_gets_the_users_own_variables_back() {
+        let vars = [
+            (WRAP_ENV, "/run"),
+            ("RUSTDOC", "/one-unit"),
+            ("RUSTDOCFLAGS", "--cfg one_unit_run"),
+            ("CARGO_TARGET_DIR", "/ours"),
+            ("X", "x"),
+        ];
+        let told = serde_json::json!({ "environment": { "RUSTDOC": null, "CARGO_TARGET_DIR": "/t", "CARGO_ENCODED_RUSTDOCFLAGS": "-Dx" } });
+        let env = environment(vars.into_iter().map(|(name, value)| (name.into(), value.into())), &told);
+        let expected = [("CARGO_TARGET_DIR", "/t"), ("CARGO_ENCODED_RUSTDOCFLAGS", "-Dx"), ("X", "x")];
+        assert_eq!(env, expected.into_iter().map(|(name, value)| (name.into(), value.into())).collect());
+    }
+
+    /// As rustc 1.100.1 does, stable and nightly.
+    #[test]
+    fn features_are_allowed_where_rustc_allows_them() {
+        let (stable, nightly) = ("rustdoc 1.100.1 (0 2026-12-01)\nrelease: 1.100.1", "rustdoc 1.102.0-nightly (0 2026-12-11)");
+        for (bootstrap, on_stable, on_nightly) in [
+            (None, false, true),
+            (Some("1"), true, true),
+            (Some("a"), true, true),
+            (Some("x,a"), true, true),
+            (Some("0"), false, true),
+            (Some("other"), false, true),
+            (Some(""), false, true),
+            (Some("-1"), false, false),
+        ] {
+            assert_eq!(allows_features(stable, bootstrap, "a"), on_stable, "{bootstrap:?}");
+            assert_eq!(allows_features(nightly, bootstrap, "a"), on_nightly, "{bootstrap:?}");
+        }
+        assert!(!allows_features("rustdoc 1.101.0-beta.2 (0 2026-12-01)", None, "a"));
+    }
+
+    #[test]
+    fn a_variable_is_read_as_it_is() {
+        let mut seen = Seen::default();
+        seen.read("# env-dep:A=one\\ntwo\n# env-dep:B=one\\\\ntwo\n");
+        assert_eq!(seen.env.get("A"), Some(&Value::from("one\ntwo")));
+        assert_eq!(seen.env.get("B"), Some(&Value::from("one\\ntwo")));
     }
 
     #[test]
@@ -826,26 +1040,73 @@ mod tests {
 
     #[test]
     fn it_passes_only_when_every_documented_target_said_so() {
-        let package = |name: &str, targets: &[&str]| Documentable {
+        use Outcome::{Failed, Passed, Unsettled};
+        let target = |label: &str, src: &str| Target {
+            label: label.into(),
+            crate_name: label.split(' ').next_back().unwrap().into(),
+            program: !label.starts_with("lib"),
+            host_only: false,
+            src: src.into(),
+        };
+        let package = |name: &str, targets: Vec<Target>| Documentable {
             id: name.into(),
             name: name.into(),
-            dir: "/w".into(),
+            dir: Path::new("/w").join(name),
             reads: vec![],
-            targets: targets.iter().map(|t| ((*t).to_owned(), PathBuf::from(t))).collect(),
+            targets,
             others: vec![],
         };
-        let report = |src: &str, outcome: Outcome| Report { src: src.into(), outcome, read: vec!["/w/x.rs".into()] };
-        let (a, t) = (package("a", &["lib a", "bin b"]), package("t", &[]));
-        let both = [report("lib a", Outcome::Passed), report("bin b", Outcome::Passed)];
-        assert_eq!(verdict(true, &both, &[&a]), Ok(true));
-        assert!(verdict(true, &both[..1], &[&a]).unwrap_err().contains("cargo didn't document bin b of a"));
-        assert!(verdict(true, &both, &[&a, &t]).unwrap_err().contains("cargo documents nothing of t"));
-        assert!(verdict(false, &both, &[&a]).unwrap_err().contains("not on a doc lint"));
-        assert!(verdict(true, &[report("lib a", Outcome::Unsettled), report("bin b", Outcome::Passed)], &[&a]).is_err());
-        assert_eq!(verdict(false, &[report("lib a", Outcome::Failed)], &[&a, &t]), Ok(false), "a failure is one, whatever else");
-        for outcome in [Outcome::Passed, Outcome::Failed, Outcome::Unsettled] {
-            let report = report("lib a", outcome);
-            assert_eq!(Report::read(&report.text()), Some(report));
+        let report = |package: &str, label: &str, triple: Option<&str>, outcome: Outcome| Report {
+            package: Path::new("/w").join(package),
+            src: "/w/a/src/lib.rs".into(),
+            crate_name: label.split(' ').next_back().unwrap().into(),
+            program: !label.starts_with("lib"),
+            triple: triple.map(str::to_owned),
+            outcome,
+            read: vec!["/w/x.rs".into()],
+        };
+        // One file for both, and for another package's library.
+        let file = "/w/a/src/lib.rs";
+        let (a, t) = (package("a", vec![target("lib a", file), target("bin b", file)]), package("t", vec![]));
+        let (lib, bin) = (|outcome| report("a", "lib a", None, outcome), |outcome| report("a", "bin b", None, outcome));
+        assert_eq!(verdict(true, &[lib(Passed), bin(Passed)], &[&a]), Ok(true));
+        assert!(verdict(true, &[lib(Passed)], &[&a]).unwrap_err().contains("cargo didn't document bin b of a"));
+        assert!(
+            verdict(true, &[lib(Passed), report("a", "bin a", None, Passed)], &[&a]).unwrap_err().contains("bin b of a"),
+            "another kind"
+        );
+        assert!(
+            verdict(true, &[lib(Passed), report("z", "bin b", None, Passed)], &[&a]).unwrap_err().contains("bin b of a"),
+            "another package"
+        );
+        for reports in [[lib(Passed), bin(Unsettled)], [bin(Unsettled), lib(Passed)], [lib(Unsettled), bin(Passed)]] {
+            assert!(verdict(true, &reports, &[&a]).unwrap_err().contains("changed while it was linted"), "{reports:?}");
+        }
+        assert!(verdict(true, &[lib(Passed), bin(Passed)], &[&a, &t]).unwrap_err().contains("cargo documents nothing of t"));
+        assert!(verdict(false, &[lib(Passed), bin(Passed)], &[&a]).unwrap_err().contains("not on a doc lint"));
+        assert_eq!(verdict(false, &[lib(Failed)], &[&a, &t]), Ok(false), "a failure is one, whatever else");
+
+        // Two `--target`s: each target for each, but a proc macro only once.
+        let mut mac = target("lib mac", file);
+        mac.host_only = true;
+        let (one, mac) = (package("a", vec![target("lib a", file)]), package("mac", vec![mac]));
+        let on = |triple, outcome| report("a", "lib a", Some(triple), outcome);
+        let host = report("mac", "lib mac", None, Passed);
+        assert_eq!(verdict(true, &[on("x", Passed), on("y", Passed), host], &[&one, &mac]), Ok(true));
+        for reports in [[on("x", Passed), on("y", Unsettled)], [on("y", Unsettled), on("x", Passed)]] {
+            assert!(verdict(true, &reports, &[&one]).is_err(), "{reports:?}");
+        }
+        let both = package("a", vec![target("lib a", file), target("bin b", file)]);
+        assert!(verdict(true, &[on("x", Passed), on("y", Passed), report("a", "bin b", Some("x"), Passed)], &[&both]).is_err());
+        // A binary and an example that a report can't tell apart.
+        let twins = package("a", vec![target("bin b", file), target("example b", file)]);
+        assert!(verdict(true, &[bin(Passed)], &[&twins]).is_err());
+        assert_eq!(verdict(true, &[bin(Passed), bin(Passed)], &[&twins]), Ok(true));
+
+        for outcome in [Passed, Failed, Unsettled] {
+            for report in [lib(outcome), on("x", outcome)] {
+                assert_eq!(Report::read(&report.text()), Some(report));
+            }
         }
         assert_eq!(Report::read("{}"), None);
     }

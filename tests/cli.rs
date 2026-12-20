@@ -3623,3 +3623,86 @@ fn rustdoc_reaches_the_crates_that_only_a_feature_connects() {
     assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("features changed of dep, used by lone, which this didn't lint"), "{err}");
 }
+
+/// `#![feature]` passes where rustc lets it through and nowhere else, whatever a run before it was allowed.
+#[test]
+fn rustdoc_allows_a_feature_only_where_cargo_doc_does() {
+    let (root, _) = doc_workspace(
+        "bootstrap",
+        &[
+            ("a/Cargo.toml", &package("a", "")),
+            ("a/src/lib.rs", "//! Crate.\n#![feature(rustc_private)]\n"),
+            ("reader/Cargo.toml", &package("reader", "")),
+            ("reader/src/lib.rs", "//! Crate.\n\n/// Text.\npub const B: Option<&str> = option_env!(\"RUSTC_BOOTSTRAP\");\n"),
+        ],
+    );
+    let run = |name: &str, value: Option<&str>| {
+        let env: Vec<_> = value.iter().map(|value| ("RUSTC_BOOTSTRAP", std::ffi::OsStr::new(*value))).collect();
+        rustdoc_in(&root, &["-p", name], &env)
+    };
+    // What `cargo doc` said of each, with 1.100.1. The first leaves a record.
+    for (value, code) in [
+        (Some("1"), 0),
+        (None, 1),
+        (Some("a"), 0),
+        (Some("x,a"), 0),
+        (Some("other"), 1),
+        (Some("0"), 1),
+        (Some("-1"), 1),
+        (Some(""), 1),
+        (Some("1"), 0),
+    ] {
+        let (got, text) = run("a", value);
+        assert_eq!(got, Some(code), "{value:?}: {text}");
+    }
+    // The same from cargo's configuration, and then without it.
+    put(&root, ".cargo/config.toml", "[env]\nRUSTC_BOOTSTRAP = \"1\"\n");
+    let (code, text) = run("a", None);
+    assert_eq!(code, Some(0), "{text}");
+    fs::remove_file(root.join(".cargo/config.toml")).unwrap();
+    let (code, text) = run("a", None);
+    assert_eq!(code, Some(1), "{text}");
+
+    // It is 1 in the passes, so a crate that reads it is linted as it would be with 1.
+    for (value, code) in [(None, 125), (Some("1"), 0), (None, 125)] {
+        let (got, text) = run("reader", value);
+        assert_eq!(got, Some(code), "{value:?}: {text}");
+    }
+    let (code, text) = rustdoc_in(&root, &["-p", "reader"], &[("RUSTC_BOOTSTRAP", "1".as_ref()), ("RUST_TARGET_PATH", "/none".as_ref())]);
+    assert_eq!(code, Some(125), "{text}");
+    // A warning that cargo is told to leave out still fails.
+    put(&root, "reader/src/lib.rs", BROKEN);
+    let (code, text) = rustdoc_in(&root, &["-p", "reader"], &[("CARGO_BUILD_WARNINGS", "allow".as_ref())]);
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// A library and a binary of one root file: the answer for one never stands for the other, whichever the directory lists first.
+#[test]
+fn rustdoc_takes_no_report_for_another_target_of_the_same_file() {
+    let bin = "\n[[bin]]\nname = \"x\"\npath = \"src/lib.rs\"\n";
+    let gated = format!("[features]\nmore = []\n{bin}required-features = [\"more\"]\n");
+    let lib = "//! Crate.\n#[allow(dead_code)]\nfn main() {}\n";
+    let (root, _) = doc_workspace("one-file", &[("a/Cargo.toml", &package("a", &gated)), ("a/src/lib.rs", lib)]);
+    let (code, text) = rustdoc_in(&root, &["-p", "a"], &[]);
+    assert_eq!(code, Some(125), "{text}");
+    assert!(last_said(&text).contains("cargo didn't document bin x of a"), "{text}");
+    let (code, text) = rustdoc_in(&root, &["-p", "a", "--", "--features", "more"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+
+    // Only the binary's own file never holds still. Another feature's name is another name for each report.
+    let lib =
+        "//! Crate.\n#![doc = include_str!(concat!(\"../\", env!(\"CARGO_CRATE_NAME\"), \".md\"))]\n#[allow(dead_code)]\nfn main() {}\n";
+    let path = rustdoc_shim(
+        &root,
+        "\"$real\" \"$@\"; code=$?\ncase \"$*\" in *'--crate-name x '*) echo \"$$\" >> \"$root/a/x.md\" ;; esac\nexit $code",
+    );
+    for name in ["f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7"] {
+        put(&root, "a/Cargo.toml", &package("a", &format!("[features]\n{name} = []\n{bin}")));
+        put(&root, "a/src/lib.rs", lib);
+        put(&root, "a/a.md", "Fine.\n");
+        put(&root, "a/x.md", "Fine.\n");
+        let (code, text) = rustdoc_in(&root, &["-p", "a"], &[("PATH", &path)]);
+        assert_eq!(code, Some(125), "{name}: {text}");
+        assert!(last_said(&text).contains("files of bin x changed while it was linted"), "{name}: {text}");
+    }
+}
