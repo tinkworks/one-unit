@@ -20,7 +20,7 @@ In GitHub Actions, with the version pinned:
 ```yaml
 - uses: taiki-e/install-action@v2
   with:
-    tool: one-unit@0.3.3
+    tool: one-unit@0.3.5
 ```
 
 Each [release](https://github.com/tinkworks/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
@@ -331,7 +331,14 @@ their own code that can differ, a target-specific dependency, a build script tha
 Swift or C that tests a platform macro, or a crate that uses one of those. It is a token scan, not a compiler, so it
 answers wider, never narrower: a file it can't place in the module tree counts. `source` gives
 `one_unit::platforms::Source::read(path, text)` of a file, which depends on the text alone: keep it by blob id and only
-changed files are read again.
+changed files are read again. `one_unit::platforms::tests(...)`, with the same arguments, answers for each of those
+crates the tests that can differ, as a [nextest filterset](https://nexte.st/docs/filtersets/) term: for each target
+(library, binary, integration test) the tests under the modules whose files differ, named by the module tree it walks
+(`#[path]` modules by their declared names, a shared `tests/common/mod.rs` once for each test that reaches it), and the
+whole target when its root file differs. It answers `package(=name)` when the reason goes beyond the crate's own Rust
+files, when the manifest gives a `[[bin]]` or `[[test]]` a path and no name, or when a differing file is reached from
+no target. The choice is by module, so it is narrower than the crate: a test in another module, or in another target,
+that calls into a differing module isn't chosen. It is meant for a platform's extra job beside a full run elsewhere.
 
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.

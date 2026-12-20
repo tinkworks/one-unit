@@ -60,7 +60,51 @@ pub fn platforms(
     on: &Target<'_>,
     against: &Target<'_>,
 ) -> Platforms {
-    let Some(graph) = deps::graph(lock) else { return Platforms::Everything("Cargo.lock can't be read".to_owned()) };
+    match analyze(lock, crates, paths, source, on, against) {
+        Ok((found, _)) => Platforms::Crates(found),
+        Err(why) => Platforms::Everything(why),
+    }
+}
+
+/// Of the crates [`platforms`] finds, the tests that can behave differently on `on`, as a [nextest filterset] term for
+/// each crate: the tests in the modules whose files differ, by the module tree walked from each test target's root
+/// (`#[path]` included), or the whole of a target whose root file differs. The whole crate (`package(=name)`) when what
+/// differs is beyond its own Rust files (its manifest, its build script, C or Objective-C, a crate it uses), when its
+/// manifest names its targets (`[lib]`, `[[bin]]`, `[[test]]`), or when a file that differs is reached from no
+/// target's root. `Err` says why it can't tell, as [`Platforms::Everything`] does.
+///
+/// It selects by module, as simee's `ci-scope.py mac-filter` does: a test in a module that doesn't differ but calls
+/// into one that does is left out. Within that choice it answers wider, never narrower.
+///
+/// [nextest filterset]: https://nexte.st/docs/filtersets/
+pub fn tests(
+    lock: &str,
+    crates: &[Crate<'_>],
+    paths: &[&str],
+    source: &mut dyn FnMut(&str) -> Option<Source>,
+    on: &Target<'_>,
+    against: &Target<'_>,
+) -> Result<BTreeMap<String, String>, String> {
+    let (found, terms) = analyze(lock, crates, paths, source, on, against)?;
+    Ok(found.keys().map(|name| (name.clone(), terms.get(name).cloned().flatten().unwrap_or_else(|| format!("package(={name})")))).collect())
+}
+
+/// A crate's filterset term ([`tests`]) when only its own Rust files differ and each is placed in a test target;
+/// `None` for the whole crate.
+type Differing = Option<String>;
+
+/// The crates found, with their reasons, and what of each differs.
+type Analysis = (BTreeMap<String, Vec<String>>, BTreeMap<String, Differing>);
+
+fn analyze(
+    lock: &str,
+    crates: &[Crate<'_>],
+    paths: &[&str],
+    source: &mut dyn FnMut(&str) -> Option<Source>,
+    on: &Target<'_>,
+    against: &Target<'_>,
+) -> Result<Analysis, String> {
+    let Some(graph) = deps::graph(lock) else { return Err("Cargo.lock can't be read".to_owned()) };
 
     // Each path belongs to the crate whose directory is the deepest manifest directory that holds it.
     let manifest_dirs: BTreeSet<&str> =
@@ -84,11 +128,13 @@ pub fn platforms(
     }
 
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut differing: BTreeMap<String, Differing> = BTreeMap::new();
     let mut builds = vec![true; crates.len()];
     for (i, krate) in crates.iter().enumerate() {
-        let (reasons, built) = own_reasons(krate, &files[i], source, on, against);
+        let (reasons, built, term) = own_reasons(krate, &files[i], source, on, against);
         builds[i] = built;
         if !reasons.is_empty() {
+            differing.insert(krate.name.to_owned(), term);
             found.insert(krate.name.to_owned(), reasons);
         }
     }
@@ -118,6 +164,7 @@ pub fn platforms(
             let via: Vec<&str> = uses[i].iter().map(|&d| crates[d].name).filter(|name| found.contains_key(*name)).collect();
             if !via.is_empty() {
                 found.insert(krate.name.to_owned(), vec![format!("uses {}", via.join(", "))]);
+                differing.insert(krate.name.to_owned(), None);
                 grew = true;
             }
         }
@@ -125,7 +172,159 @@ pub fn platforms(
             break;
         }
     }
-    Platforms::Crates(found)
+    Ok((found, differing))
+}
+
+/// A target as nextest runs it.
+#[derive(Clone)]
+enum Binary {
+    /// Its binary id.
+    Tests(String),
+    /// An example or a bench: no tests run.
+    None,
+}
+
+/// Where a file is: its target and its module path from the target's root.
+type Places = BTreeMap<String, Vec<(Binary, Vec<String>)>>;
+
+/// The target whose root is `root` (relative to the crate), by Cargo's conventions; `None` for a root it can't name.
+fn binary(name: &str, root: &str) -> Option<Binary> {
+    let parts: Vec<&str> = root.split('/').collect();
+    Some(match parts.as_slice() {
+        ["src", "lib.rs"] => Binary::Tests(name.to_owned()),
+        ["src", "main.rs"] => Binary::Tests(format!("{name}::bin/{name}")),
+        ["src", "bin", file] => Binary::Tests(format!("{name}::bin/{}", file.strip_suffix(".rs")?)),
+        ["src", "bin", dir, "main.rs"] => Binary::Tests(format!("{name}::bin/{dir}")),
+        ["tests", file] => Binary::Tests(format!("{name}::{}", file.strip_suffix(".rs")?)),
+        ["tests", dir, "main.rs"] => Binary::Tests(format!("{name}::{dir}")),
+        ["examples" | "benches", ..] => Binary::None,
+        _ => return None,
+    })
+}
+
+/// The targets the manifest names by path, by their root (relative to the crate); `None` when it names one it can't
+/// place (a `[[bin]]` or `[[test]]` with a path and no name).
+fn named_targets(krate: &Crate<'_>) -> Option<BTreeMap<String, Binary>> {
+    let mut out = BTreeMap::new();
+    let mut section = "";
+    let (mut name, mut path): (Option<String>, Option<String>) = (None, None);
+    let mut end = |section: &str, name: &mut Option<String>, path: &mut Option<String>| -> Option<()> {
+        if let Some(path) = path.take() {
+            let binary = match section {
+                "[lib]" => Binary::Tests(krate.name.to_owned()),
+                "[[bin]]" => Binary::Tests(format!("{}::bin/{}", krate.name, name.as_ref()?)),
+                "[[test]]" => Binary::Tests(format!("{}::{}", krate.name, name.as_ref()?)),
+                _ => Binary::None,
+            };
+            out.insert(path, binary);
+        }
+        *name = None;
+        Some(())
+    };
+    for line in krate.manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            end(section, &mut name, &mut path)?;
+            section = line;
+            continue;
+        }
+        if !matches!(section, "[lib]" | "[[bin]]" | "[[test]]" | "[[example]]" | "[[bench]]") {
+            continue;
+        }
+        let value = |key: &str| {
+            let rest = line.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim();
+            Some(rest.strip_prefix('"')?.strip_suffix('"')?.to_owned())
+        };
+        if let Some(v) = value("name") {
+            name = Some(v);
+        } else if let Some(v) = value("path") {
+            path = Some(v.trim_start_matches("./").to_owned());
+        }
+    }
+    end(section, &mut name, &mut path)?;
+    Some(out)
+}
+
+/// The filterset term for the tests of crate `name` that `differing` (files relative to the crate) can change, from the
+/// module tree of each target compiled on `target`; `None` for the whole crate.
+fn selection(
+    krate: &Crate<'_>,
+    scans: &BTreeMap<String, (String, Source)>,
+    roots: &[(String, Kind)],
+    differing: &BTreeSet<String>,
+    target: &Target<'_>,
+) -> Option<String> {
+    let named = named_targets(krate)?;
+    // Each file, with where it is: its target's binary id (`None`: no tests) and its module path there.
+    let mut places: Places = BTreeMap::new();
+    for (root, _) in roots.iter().filter(|(_, kind)| *kind == Kind::Code) {
+        let id = match named.get(root.as_str()) {
+            Some(id) => id.clone(),
+            None => binary(krate.name, root)?,
+        };
+        let mut walked = BTreeSet::new();
+        place(scans, root, true, Vec::new(), target, &mut walked, &mut |file, path| {
+            places.entry(file.to_owned()).or_default().push((id.clone(), path.to_vec()));
+        });
+    }
+    let mut whole: BTreeSet<String> = BTreeSet::new();
+    let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for file in differing {
+        for (id, path) in places.get(file)? {
+            let Binary::Tests(id) = id else { continue };
+            if path.is_empty() {
+                whole.insert(id.clone());
+            } else {
+                modules.entry(id.clone()).or_default().insert(path.join("::"));
+            }
+        }
+    }
+    let ids: BTreeSet<&String> = whole.iter().chain(modules.keys()).collect();
+    let terms: Vec<String> = ids
+        .into_iter()
+        .map(|id| match modules.get(id).filter(|_| !whole.contains(id)) {
+            Some(paths) => {
+                format!("(binary_id(={id}) & test(/^(?:{})(?:::|$)/))", paths.iter().map(String::as_str).collect::<Vec<_>>().join("|"))
+            }
+            None => format!("binary_id(={id})"),
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" | "))
+}
+
+/// Walks the module tree from `path` as [`visit`] does, through the modules compiled on `target` only, telling `found`
+/// each file and its module path from the target's root.
+fn place(
+    scans: &BTreeMap<String, (String, Source)>,
+    path: &str,
+    owns_dir: bool,
+    module: Vec<String>,
+    target: &Target<'_>,
+    walked: &mut BTreeSet<String>,
+    found: &mut dyn FnMut(&str, &[String]),
+) {
+    let Some((_, scan)) = scans.get(path) else { return };
+    if scan.file_cfgs.iter().any(|c| c.as_ref().is_some_and(|c| c.off(target))) || !walked.insert(path.to_owned()) {
+        return;
+    }
+    found(path, &module);
+    let here = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let join = |dir: &str, rest: &str| if dir.is_empty() { rest.to_owned() } else { format!("{dir}/{rest}") };
+    let own = if owns_dir { here.to_owned() } else { join(here, path.rsplit_once('/').map_or(path, |(_, f)| f).trim_end_matches(".rs")) };
+    for child in &scan.mods {
+        if child.cfgs.iter().any(|c| c.as_ref().is_some_and(|c| c.off(target))) {
+            continue;
+        }
+        let candidates = match &child.path {
+            Some(p) => vec![normalize(&join(here, p))],
+            None => vec![join(&own, &format!("{}.rs", child.name)), join(&own, &format!("{}/mod.rs", child.name))],
+        };
+        if let Some(file) = candidates.into_iter().find(|c| scans.contains_key(c)) {
+            let owns = file.ends_with("/mod.rs") || file == "mod.rs";
+            let mut inner = module.clone();
+            inner.push(child.name.clone());
+            place(scans, &file, owns, inner, target, walked, found);
+        }
+    }
 }
 
 /// The reasons of a crate's own, and whether it builds on `on` at all.
@@ -135,8 +334,11 @@ fn own_reasons(
     source: &mut dyn FnMut(&str) -> Option<Source>,
     on: &Target<'_>,
     against: &Target<'_>,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, Differing) {
     let mut reasons = manifest_reasons(krate, on, against);
+    // Reasons beyond the crate's own Rust files make its whole crate differ.
+    let mut beyond = !reasons.is_empty();
+    let mut rust: BTreeSet<String> = BTreeSet::new();
     let rel = |path: &str| -> String { if krate.dir.is_empty() { path.to_owned() } else { path[krate.dir.len() + 1..].to_owned() } };
 
     let mut scans: BTreeMap<String, (String, Source)> = BTreeMap::new();
@@ -147,14 +349,21 @@ fn own_reasons(
                 Some(found) if ext != "rs" => {
                     if found.platform_macro {
                         reasons.push(format!("{path} tests a platform macro"));
+                        beyond = true;
                     }
                 }
                 Some(found) => {
                     scans.insert(rel(path), (path.to_owned(), found));
                 }
-                None => reasons.push(format!("{path} can't be read")),
+                None => {
+                    reasons.push(format!("{path} can't be read"));
+                    beyond = true;
+                }
             },
-            "m" | "mm" | "swift" => reasons.push(format!("{path} is Objective-C or Swift")),
+            "m" | "mm" | "swift" => {
+                reasons.push(format!("{path} is Objective-C or Swift"));
+                beyond = true;
+            }
             _ => {}
         }
     }
@@ -172,17 +381,25 @@ fn own_reasons(
         if seen.get(relative) == Some(&false) {
             continue;
         }
+        let build = roots.iter().any(|(root, kind)| root == relative && *kind == Kind::Build);
         if let Some(reason) = scan.reason(on, against) {
             reasons.push(format!("{path}{reason}"));
+            if build {
+                beyond = true;
+            } else {
+                rust.insert(relative.clone());
+            }
         }
-        if roots.iter().any(|(root, kind)| root == relative && *kind == Kind::Build) && scan.reads_target {
+        if build && scan.reads_target {
             reasons.push(format!("{path} is a build script that reads the target"));
+            beyond = true;
         }
     }
     if !builds {
         reasons.clear();
     }
-    (reasons, builds)
+    let term = if beyond { None } else { selection(krate, &scans, &roots, &rust, on) };
+    (reasons, builds, term)
 }
 
 /// The target sections of a manifest that can apply on `on` and not on `against`.
@@ -485,8 +702,8 @@ fn mod_decls(code: &[u8], attrs: &BTreeMap<usize, Vec<String>>) -> Vec<Mod> {
             continue;
         }
         let name_at = skip_space(code, found + 3);
-        let name = ident(code, name_at);
-        if name.is_empty() || code.get(skip_space(code, name_at + name.len())) != Some(&b';') {
+        let (name, len) = mod_name(code, name_at);
+        if name.is_empty() || code.get(skip_space(code, name_at + len)) != Some(&b';') {
             continue;
         }
         let mut module = Mod { name: name.to_owned(), ..Mod::default() };
@@ -542,8 +759,8 @@ fn mod_lines(text: &str) -> Vec<Mod> {
             continue;
         }
         let rest = text[at + 4..].trim_start();
-        let name = ident(rest.as_bytes(), 0);
-        if name.is_empty() || !rest[name.len()..].trim_start().starts_with(';') {
+        let (name, len) = mod_name(rest.as_bytes(), 0);
+        if name.is_empty() || !rest[len..].trim_start().starts_with(';') {
             continue;
         }
         let mut path = None;
@@ -565,6 +782,18 @@ fn is_ident(b: u8) -> bool {
 }
 
 /// The identifier at `at`, or `""`.
+/// A module's name at `at`, a raw identifier (`r#type`) without its prefix, and how many bytes it takes.
+fn mod_name(bytes: &[u8], at: usize) -> (&str, usize) {
+    let name = ident(bytes, at);
+    if name == "r" && bytes.get(at + 1) == Some(&b'#') {
+        let raw = ident(bytes, at + 2);
+        if !raw.is_empty() {
+            return (raw, raw.len() + 2);
+        }
+    }
+    (name, name.len())
+}
+
 fn ident(bytes: &[u8], at: usize) -> &str {
     let end = bytes[at.min(bytes.len())..].iter().position(|&b| !is_ident(b)).map_or(bytes.len(), |n| at + n);
     std::str::from_utf8(&bytes[at.min(end)..end]).unwrap_or("")
@@ -919,5 +1148,109 @@ version = "0.1.0"
             ("crates/plain/tests/util.rs", "fn f() {}\n"),
         ];
         assert!(answer(&crates(PLAIN), &files).is_empty(), "win/x.rs is Windows' only");
+    }
+
+    fn filters(crates: &[Crate<'_>], files: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        paths.extend(crates.iter().map(|c| -> &str { c.manifest_path() }));
+        let mut read = |path: &str| files.iter().find(|(p, _)| *p == path).map(|(p, t)| Source::read(p, t));
+        tests(LOCK, crates, &paths, &mut read, &MAC, &LINUX).expect("can tell")
+    }
+
+    #[test]
+    fn the_tests_that_differ_are_their_modules_and_targets_or_the_whole_crate() {
+        let mac = "#[cfg(target_os = \"macos\")]\nfn mac() {}\n";
+        let files = [
+            ("crates/core/src/lib.rs", "mod sys;\nmod net;\nmod plain;\n"),
+            ("crates/core/src/sys.rs", mac),
+            ("crates/core/src/net/mod.rs", "mod unix;\n"),
+            ("crates/core/src/net/unix.rs", mac),
+            ("crates/core/src/plain.rs", "fn f() {}\n"),
+            ("crates/core/tests/e2e.rs", mac),
+            ("crates/core/src/bin/tool.rs", mac),
+            ("crates/kvm/src/lib.rs", mac),
+            ("crates/plain/src/main.rs", "mod os;\n"),
+            ("crates/plain/src/os.rs", mac),
+        ];
+        let found = filters(&crates(PLAIN), &files);
+        assert_eq!(
+            found["core"],
+            "(binary_id(=core) & test(/^(?:net::unix|sys)(?:::|$)/)) | binary_id(=core::bin/tool) | binary_id(=core::e2e)"
+        );
+        assert_eq!(found["kvm"], "binary_id(=kvm)", "its root file differs");
+        assert_eq!(found["api"], "package(=api)", "it differs through core");
+        assert_eq!(found["plain"], "(binary_id(=plain::bin/plain) & test(/^(?:os)(?:::|$)/))", "a binary's modules");
+    }
+
+    #[test]
+    fn a_reason_beyond_the_crates_rust_takes_the_whole_crate() {
+        let manifest = "[package]\nname = \"core\"\n[target.'cfg(target_os = \"macos\")'.dependencies]\nx = \"1\"\n";
+        let files = [("crates/core/src/lib.rs", "mod sys;\n"), ("crates/core/src/sys.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n")];
+        assert_eq!(filters(&crates(manifest), &files)["core"], "package(=core)");
+        let objc = [
+            ("crates/plain/src/lib.rs", "mod a;\n"),
+            ("crates/plain/src/a.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n"),
+            ("crates/plain/src/shim.m", ""),
+        ];
+        assert_eq!(filters(&crates(PLAIN), &objc)["plain"], "package(=plain)");
+    }
+
+    #[test]
+    fn a_shared_test_module_is_named_from_the_test_that_reaches_it() {
+        let mac = "#[cfg(target_os = \"macos\")]\nfn mac() {}\n";
+        let files = [
+            ("crates/plain/src/lib.rs", "fn f() {}\n"),
+            ("crates/plain/tests/a.rs", "mod common;\n"),
+            ("crates/plain/tests/b.rs", "mod common;\n"),
+            ("crates/plain/tests/common/mod.rs", mac),
+        ];
+        assert_eq!(
+            filters(&crates(PLAIN), &files)["plain"],
+            "(binary_id(=plain::a) & test(/^(?:common)(?:::|$)/)) | (binary_id(=plain::b) & test(/^(?:common)(?:::|$)/))"
+        );
+    }
+
+    #[test]
+    fn a_path_attribute_module_keeps_its_declared_name() {
+        let files = [
+            ("crates/plain/src/lib.rs", "#[path = \"platform/darwin.rs\"]\nmod os;\n"),
+            ("crates/plain/src/platform/darwin.rs", "#[cfg(target_os = \"macos\")]\nfn mac() {}\n"),
+        ];
+        assert_eq!(filters(&crates(PLAIN), &files)["plain"], "(binary_id(=plain) & test(/^(?:os)(?:::|$)/))");
+    }
+
+    #[test]
+    fn a_library_and_a_binary_are_told_apart() {
+        let mac = "#[cfg(target_os = \"macos\")]\nfn mac() {}\n";
+        let files = [
+            ("crates/plain/src/lib.rs", "mod a;\n"),
+            ("crates/plain/src/a.rs", mac),
+            ("crates/plain/src/main.rs", "mod cli;\n"),
+            ("crates/plain/src/cli.rs", mac),
+        ];
+        assert_eq!(
+            filters(&crates(PLAIN), &files)["plain"],
+            "(binary_id(=plain) & test(/^(?:a)(?:::|$)/)) | (binary_id(=plain::bin/plain) & test(/^(?:cli)(?:::|$)/))"
+        );
+    }
+
+    #[test]
+    fn targets_the_manifest_names_take_their_names() {
+        let mac = "#[cfg(target_os = \"macos\")]\nfn f() {}\n";
+        let files = [("crates/core/src/core.rs", "mod a;\n"), ("crates/core/src/a.rs", mac)];
+        let lib = "[package]\nname = \"core\"\n[lib]\npath = \"src/core.rs\"\ndoctest = false\n";
+        assert_eq!(filters(&crates(lib), &files)["core"], "(binary_id(=core) & test(/^(?:a)(?:::|$)/))");
+        let test = [("crates/core/src/lib.rs", "fn f() {}\n"), ("crates/core/it/main.rs", mac)];
+        let manifest = "[package]\nname = \"core\"\n[[test]]\nname = \"it\"\npath = \"it/main.rs\"\n";
+        assert_eq!(filters(&crates(manifest), &test)["core"], "binary_id(=core::it)");
+        let nameless = "[package]\nname = \"core\"\n[[test]]\npath = \"it/main.rs\"\n";
+        assert_eq!(filters(&crates(nameless), &test)["core"], "package(=core)", "a target it can't name");
+    }
+
+    #[test]
+    fn a_raw_identifier_module_is_named_without_its_prefix() {
+        let files =
+            [("crates/plain/src/lib.rs", "mod r#type;\n"), ("crates/plain/src/type.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n")];
+        assert_eq!(filters(&crates(PLAIN), &files)["plain"], "(binary_id(=plain) & test(/^(?:type)(?:::|$)/))");
     }
 }

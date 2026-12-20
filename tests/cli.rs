@@ -2250,9 +2250,17 @@ fn range_shares_no_worktree_and_replaces_only_its_own() {
     leave();
     let mode = |mode| fs::set_permissions(dir.join("base"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
     mode(0o555);
-    let err = range("new", &[]);
-    mode(0o755);
-    assert!(last(&err).contains(dir.to_str().unwrap()), "{err}");
+    // Root writes where the mode says no: with nothing read-only, there is nothing to leave behind.
+    let read_only = fs::write(dir.join("base/probe"), "").is_err();
+    if read_only {
+        let err = range("new", &[]);
+        mode(0o755);
+        assert!(last(&err).contains(dir.to_str().unwrap()), "{err}");
+    } else {
+        mode(0o755);
+        fs::remove_file(dir.join("base/probe")).unwrap();
+        eprintln!("skipped the read-only leftover: this user can write to a directory with mode 0o555 (root)");
+    }
     assert!(last(&range("new", &[])).contains(ended));
 
     // Another run has the build folder; or had it, and `cargo clean` took its lock file away.
