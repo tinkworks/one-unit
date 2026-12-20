@@ -10,6 +10,8 @@ mod proc;
 mod range;
 mod repo;
 mod run;
+mod rustdoc;
+mod sha256;
 mod stress;
 mod unit;
 
@@ -106,6 +108,25 @@ enum Cmd {
         #[arg(last = true)]
         cargo: Vec<OsString>,
     },
+    /// Lint the docs of the crates a change reaches (the changed ones and the ones that use them), or of the `--package`s:
+    /// a broken link or invalid HTML fails, as in `cargo doc`, but nothing is rendered and no crate waits for another's
+    /// lock on `target/doc`. Each crate is linted as cargo asks and again with `--document-private-items`, and a crate that
+    /// passed isn't linted again until what it reads changes. A changed file that this doesn't cover, or a crate it can't lint,
+    /// is 125.
+    Rustdoc {
+        /// A commit, branch or tag; the change is everything since its merge base with HEAD, and the working tree.
+        #[arg(required_unless_present = "package", conflicts_with = "package")]
+        base: Option<String>,
+        /// Lint these crates, whatever changed. Repeatable.
+        #[arg(long, short, value_name = "CRATE")]
+        package: Vec<String>,
+        /// As for `affected`: a path that can't affect any crate. Repeatable.
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new(), requires = "base")]
+        ignore: Vec<String>,
+        /// More arguments for cargo, such as `--target aarch64-apple-darwin` or `--no-default-features`.
+        #[arg(last = true)]
+        cargo: Vec<OsString>,
+    },
     /// Type-check one crate with one feature and no default features.
     Feature {
         package: String,
@@ -197,6 +218,10 @@ impl FromStr for Source {
 }
 
 fn main() -> ExitCode {
+    // cargo runs this binary as `rustdoc` for `one-unit rustdoc`: before the command line is read as ours.
+    if let Some(code) = rustdoc::wrapper() {
+        return ExitCode::from(code);
+    }
     let start = Instant::now();
     match run(Cli::parse().command) {
         Ok(Answered::Verdict(verdict, what)) => {
@@ -264,8 +289,17 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
         Cmd::Doc { package, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["doc", "--no-deps", "-p", &package]).args(extra).env("RUSTDOCFLAGS", "-D warnings");
-            Ok((check(cmd, &package)?, format!("doc {package}")).into())
+            let mut verdict = check(cmd, &package)?;
+            // Cargo passes a crate with nothing to document.
+            if verdict == Verdict::Passed
+                && let Some(id) = package_id(&package)?
+            {
+                let nothing = repo::documents()?.packages.iter().any(|p| p.id == id && p.targets.is_empty());
+                verdict = if nothing { Verdict::Unknown("cargo documents nothing of it") } else { verdict };
+            }
+            Ok((verdict, format!("doc {package}")).into())
         }
+        Cmd::Rustdoc { base, package, ignore, cargo: extra } => doc_lints(base.as_deref(), package, &ignore, &extra).map(Answered::from),
         Cmd::Feature { package, feature, cargo: extra } => {
             let mut cmd = cargo();
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
@@ -457,8 +491,15 @@ fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
     if cmd.status().context("start cargo")?.success() {
         return Ok(Verdict::Passed);
     }
-    let known = cargo().args(["pkgid", "-p", package]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    Ok(if known.success() { Verdict::Failed } else { Verdict::Unknown("no such crate, or the workspace doesn't load") })
+    Ok(if package_id(package)?.is_some() { Verdict::Failed } else { Verdict::Unknown(NO_CRATE) })
+}
+
+const NO_CRATE: &str = "no such crate, or the workspace doesn't load";
+
+/// What cargo calls the package that `-p` names, if there is one.
+fn package_id(package: &str) -> anyhow::Result<Option<String>> {
+    let out = cargo().args(["pkgid", "-p", package]).stdin(Stdio::null()).stderr(Stdio::null()).output().context("start cargo")?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned()))
 }
 
 /// Runs cargo and returns what it compiled, now or before. The user sees what they would without the JSON: what cargo
@@ -608,25 +649,167 @@ fn recheck(
     Ok(Some((Verdict::Passed, format!("clippy and test {}{with}", names(&shared)))))
 }
 
+/// The change since a base, and what it touches.
+struct Change {
+    top: PathBuf,
+    workspace: Workspace,
+    merge_base: String,
+    files: Vec<PathBuf>,
+    lists: affected::Lists,
+    plan: affected::Plan,
+}
+
+impl Change {
+    /// In the graph with all features if `all_features`, for this platform and `platforms`.
+    fn since(base: &str, ignore: &[String], all_features: bool, platforms: &[String]) -> anyhow::Result<Self> {
+        let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
+        // First: resolving can rewrite `Cargo.lock`, which is then a change.
+        let workspace = repo::workspace(&top, all_features, platforms)?;
+        let (root, nodes) = (&workspace.root, &workspace.nodes);
+        let merge_base = repo::merge_base(&top, base)?;
+        let files = repo::changed_files(&top, &merge_base)?;
+        anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+        let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
+        let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
+        let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
+        Ok(Self { top, workspace, merge_base, files, lists, plan })
+    }
+
+    /// These files from the git top level, for a message.
+    fn shown(&self, files: &[&Path]) -> String {
+        files.iter().map(|f| f.strip_prefix(&self.top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Why no changed file belongs to a crate.
+    fn nothing(&self) -> anyhow::Error {
+        let wide: Vec<_> = self.plan.workspace_wide.iter().map(PathBuf::as_path).collect();
+        let is_ignored = |f: &&Path| !wide.contains(f) && self.lists.ignore.iter().any(|i| f.starts_with(i));
+        let ignored: Vec<_> = self.files.iter().map(PathBuf::as_path).filter(is_ignored).collect();
+        let why = [("workspace-wide", wide), ("ignored", ignored)].into_iter().filter(|(_, files)| !files.is_empty());
+        let why = why.map(|(what, files)| format!(" ({what}: {})", self.shown(&files))).collect::<Vec<_>>().concat();
+        anyhow::anyhow!("can't tell, no changed file belongs to a crate{why}")
+    }
+
+    /// Whether the change can have given a package other features, when only `checked` members were looked at.
+    fn can_refeature(&self, checked: usize) -> bool {
+        checked < self.plan.members && self.files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock"))
+    }
+
+    fn features(&self) -> anyhow::Result<(Features, Features)> {
+        features_around(&self.workspace, &self.top, &self.merge_base, &self.files)
+    }
+
+    /// What linting the docs of `linted` doesn't vouch for, although it passed.
+    fn undocumented(&self, linted: &[Krate], documents: &repo::Documents, reports: &[rustdoc::Report]) -> anyhow::Result<Vec<String>> {
+        let mut reasons = Vec::new();
+        let unchecked = self.plan.unchecked();
+        if !unchecked.is_empty() {
+            reasons.push(format!("{} changed and no step covers it", self.shown(&unchecked)));
+        }
+
+        let read: BTreeSet<PathBuf> = reports.iter().flat_map(|r| &r.read).filter_map(|f| f.canonicalize().ok()).collect();
+        let sources = self.plan.sources.iter().filter(|f| !unchecked.contains(&f.as_path()));
+        // One that is gone has nothing left to document.
+        let unread: Vec<&Path> = sources.filter(|f| f.canonicalize().is_ok_and(|f| !read.contains(&f))).map(PathBuf::as_path).collect();
+        if !unread.is_empty() {
+            let texts = read.iter().filter_map(|f| std::fs::read_to_string(f).ok());
+            let named = texts.flat_map(|text| rustdoc::named(&text)).collect();
+            // The deepest one owns it: a crate can be in the `tests/` of another.
+            let owner = |f: &Path| documents.packages.iter().filter(|p| f.starts_with(&p.dir)).max_by_key(|p| p.dir.components().count());
+            let never = |f: &&Path| owner(f).is_some_and(|p| p.never_documents(f, &named));
+            let unread: Vec<&Path> = unread.into_iter().filter(|f| !never(f)).collect();
+            if !unread.is_empty() {
+                reasons.push(format!("{} changed and no documented crate read it (try -- --all-features)", self.shown(&unread)));
+            }
+        }
+
+        if self.can_refeature(linted.len()) {
+            let nodes = &self.workspace.nodes;
+            match self.features() {
+                Ok((before, now)) => {
+                    let moved = affected::refeatured(nodes, &now, &before);
+                    let mut shared = affected::who_uses(nodes, &moved);
+                    shared.retain(|k| !linted.contains(k));
+                    if !shared.is_empty() {
+                        let moved = names(moved.iter().map(|&i| &nodes[i].krate));
+                        reasons.push(format!("features changed of {moved}, used by {}, which this didn't lint", names(&shared)));
+                    }
+                }
+                Err(e) => reasons.push(blind(&e)),
+            }
+        }
+        if repo::changed_files(&self.top, &self.merge_base)? != self.files {
+            reasons.push("files were added to the change, or taken from it, while it was linted".to_owned());
+        }
+        Ok(reasons)
+    }
+}
+
+fn blind(why: &anyhow::Error) -> String {
+    format!("the features before the change can't be read, so it can break a crate that only shares a dependency: {why:#}")
+}
+
+/// The doc lints of `package`s, or of the crates a change since `base` reaches: the changed ones and the ones that use them, as
+/// `affected` finds them. When it may pass is in `rustdoc`.
+fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra: &[OsString]) -> anyhow::Result<(Verdict, String)> {
+    // A feature or a platform that cargo is asked for can make a crate a dependent. Any feature counts as all of them.
+    let given: Vec<String> = extra.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let features = given.iter().any(|arg| arg == "--all-features" || arg.starts_with("--features") || arg.starts_with("-F"));
+    let mut platforms: Vec<String> = given.iter().filter_map(|arg| arg.strip_prefix("--target=")).map(str::to_owned).collect();
+    platforms.extend(given.windows(2).filter(|two| two[0] == "--target").map(|two| two[1].clone()));
+    platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
+    let change = base.map(|base| Change::since(base, ignore, features, &platforms)).transpose()?;
+    let crates = match &change {
+        Some(Change { plan, .. }) => [&plan.changed[..], &plan.dependents].concat(),
+        // As `-p` takes it, until cargo has read the workspace.
+        None => package.into_iter().map(|name| Krate { id: name.clone(), name }).collect(),
+    };
+    if let (Some(change), true) = (&change, crates.is_empty()) {
+        return Err(change.nothing());
+    }
+    let what = format!("rustdoc {}", names(&crates));
+    let documents = repo::documents()?;
+    let (passed, reports) = rustdoc::run(&crates.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), extra, &documents)?;
+
+    let mut packages = Vec::new();
+    for krate in &crates {
+        let id = if change.is_some() { Some(krate.id.clone()) } else { package_id(&krate.id)? };
+        let Some(id) = id else { return Ok((Verdict::Unknown(NO_CRATE), what)) };
+        let found = documents.packages.iter().find(|p| p.id == id);
+        packages.push(found.with_context(|| format!("can't tell, {} isn't a member of this workspace", krate.name))?);
+    }
+    let reasons = match (rustdoc::verdict(passed, &reports, &packages), &change) {
+        (Ok(false), _) => return Ok((Verdict::Failed, what)),
+        (Err(why), _) => vec![why],
+        (Ok(true), None) => Vec::new(),
+        (Ok(true), Some(change)) => {
+            let mut reasons = change.undocumented(&crates, &documents, &reports)?;
+            // From `build.target` in a configuration file.
+            let known = |triple: &String| *triple == change.workspace.host || platforms.contains(triple);
+            let others: BTreeSet<&str> =
+                reports.iter().filter_map(|r| r.triple.as_ref()).filter(|t| !known(t)).map(String::as_str).collect();
+            if !others.is_empty() {
+                let others = others.into_iter().collect::<Vec<_>>().join(", ");
+                reasons.push(format!("cargo documents for {others}, where other crates can be dependents (name it with -- --target)"));
+            }
+            reasons
+        }
+    };
+    anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({what})", reasons.join("; "));
+    Ok((Verdict::Passed, what))
+}
+
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
 fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
-    let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
-    // First: resolving can rewrite `Cargo.lock`, which is then a change.
-    let workspace = repo::workspace(&top, all_features)?;
-    let (root, nodes) = (&workspace.root, &workspace.nodes);
-    let merge_base = repo::merge_base(&top, base)?;
-    let files = repo::changed_files(&top, &merge_base)?;
-    anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
+    let change = Change::since(base, ignore, all_features, &[])?;
+    let Change { workspace, lists, plan, .. } = &change;
+    let root = &workspace.root;
     let filter = filterset.map_or_else(String::new, |expr| format!(" --filterset {}", quoted(expr)));
     let what = format!("affected {base}{}{filter}", if all_features { " --all-features" } else { "" });
 
-    let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
-    let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
-    let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
-    let shown =
-        |files: &[&Path]| files.iter().map(|f| f.strip_prefix(&top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ");
+    let shown = |files: &[&Path]| change.shown(files);
     if !lists.edited.is_empty() {
         let manifests = shown(&lists.edited.iter().map(PathBuf::as_path).collect::<Vec<_>>());
         say(&format!("this change edits the list in {manifests}, so it excuses no file yet"));
@@ -680,24 +863,19 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         ran.push(format!("clippy {}", names(&plan.dependents)));
     }
     // Nothing else changes the features of a package. If every member changed, nobody is left to find.
-    let mut blind = None;
-    if plan.changed.len() < plan.members && files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock")) {
-        match features_around(&workspace, &top, &merge_base, &files) {
-            Ok(features) => match recheck(&workspace, &features, &steps, filterset)? {
+    let mut shared = None;
+    if change.can_refeature(plan.changed.len()) {
+        match change.features() {
+            Ok(features) => match recheck(workspace, &features, &steps, filterset)? {
                 Some((Verdict::Passed, which)) => ran.push(format!("for changed features {which}")),
                 Some((verdict, which)) => return Ok((verdict, format!("{what}: {which}"))),
                 None => {}
             },
-            Err(e) => blind = Some(format!("{e:#}")),
+            Err(e) => shared = Some(blind(&e)),
         }
     }
     if ran.is_empty() {
-        let wide: Vec<_> = plan.workspace_wide.iter().map(PathBuf::as_path).collect();
-        let is_ignored = |f: &&Path| !wide.contains(f) && lists.ignore.iter().any(|i| f.starts_with(i));
-        let ignored: Vec<_> = files.iter().map(PathBuf::as_path).filter(is_ignored).collect();
-        let why = [("workspace-wide", wide), ("ignored", ignored)].into_iter().filter(|(_, files)| !files.is_empty());
-        let why = why.map(|(what, files)| format!(" ({what}: {})", shown(&files))).collect::<Vec<_>>().concat();
-        anyhow::bail!("can't tell, no changed file belongs to a crate{why}");
+        return Err(change.nothing());
     }
     let ran = format!("{what}: {}", ran.join("; "));
     let unchecked = plan.unchecked();
@@ -715,9 +893,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
         reasons.push(format!("{} {why}", shown(&untested)));
     }
-    if let Some(why) = blind {
-        reasons.push(format!("the features before the change can't be read, so it can break a crate that only shares a dependency: {why}"));
-    }
+    reasons.extend(shared);
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran))
 }

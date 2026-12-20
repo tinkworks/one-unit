@@ -80,8 +80,8 @@ pub(crate) fn prefix() -> anyhow::Result<String> {
     Ok(git_alone(Path::new("."), &["rev-parse", "--show-prefix"])?.trim_end_matches('\n').to_owned())
 }
 
-/// The folder cargo builds into here.
-pub(crate) fn target_dir() -> anyhow::Result<PathBuf> {
+/// What `cargo metadata` says without resolving anything.
+fn metadata() -> anyhow::Result<serde_json::Value> {
     let out = cargo()
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .stdin(Stdio::null())
@@ -89,20 +89,105 @@ pub(crate) fn target_dir() -> anyhow::Result<PathBuf> {
         .output()
         .context("start cargo")?;
     anyhow::ensure!(out.status.success(), "can't tell, the workspace doesn't load");
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")?;
-    Ok(meta["target_directory"].as_str().context("can't tell, cargo metadata lacks a field")?.into())
+    serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")
+}
+
+/// The folder cargo builds into here.
+pub(crate) fn target_dir() -> anyhow::Result<PathBuf> {
+    Ok(metadata()?["target_directory"].as_str().context("can't tell, cargo metadata lacks a field")?.into())
+}
+
+/// What `cargo doc` documents here, and where it builds.
+pub(crate) struct Documents {
+    pub(crate) target: PathBuf,
+    /// Where it keeps what it builds on the way, which is `target` unless the user's configuration says otherwise.
+    pub(crate) build: PathBuf,
+    /// Every member.
+    pub(crate) packages: Vec<Documentable>,
+}
+
+pub(crate) struct Documentable {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// Canonical, as every path here but those in `reads`, which are from this one.
+    pub(crate) dir: PathBuf,
+    pub(crate) reads: Vec<String>,
+    /// What `cargo doc` documents by default. It leaves out a binary with its library's name. One whose required features are
+    /// off is among them.
+    pub(crate) targets: Vec<Target>,
+    /// The root files of its tests, benches, examples and build script, if they aren't documented.
+    pub(crate) others: Vec<PathBuf>,
+}
+
+/// A target that `cargo doc` documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// What to call it, such as `bin tool`.
+    pub(crate) label: String,
+    /// As rustdoc is told it: with `_` for `-`.
+    pub(crate) crate_name: String,
+    /// A program, so a binary or an example, and not some kind of library.
+    pub(crate) program: bool,
+    /// A proc macro, which is built for this machine whatever `--target` says.
+    pub(crate) host_only: bool,
+    pub(crate) src: PathBuf,
+}
+
+impl Documentable {
+    /// Whether this source file can only be a test's, a bench's, an example's or the build script's. `named` are the files that
+    /// the documented targets name in a string, and so could take in from anywhere.
+    pub(crate) fn never_documents(&self, file: &Path, named: &BTreeSet<String>) -> bool {
+        let below = |root: &PathBuf| root.parent().is_some_and(|dir| file.starts_with(dir));
+        // A build script is in the package's own directory, where everything is.
+        let beside = |root: &&PathBuf| root.parent() != Some(&*self.dir) && below(root);
+        let other = self.others.iter().any(|root| root == file) || self.others.iter().any(|root| beside(&root));
+        let documented = self.targets.iter().any(|t| t.src == file || (below(&t.src) && !self.others.iter().any(|o| o == file)));
+        other && !documented && !file.file_name().is_some_and(|name| named.contains(&*name.to_string_lossy()))
+    }
+}
+
+pub(crate) fn documents() -> anyhow::Result<Documents> {
+    let lacks = || "can't tell, cargo metadata lacks a field";
+    let meta = metadata()?;
+    let mut packages = Vec::new();
+    for package in meta["packages"].as_array().with_context(lacks)? {
+        let text = |v: &serde_json::Value, key: &str| v[key].as_str().map(str::to_owned).with_context(lacks);
+        let manifest = PathBuf::from(text(package, "manifest_path")?);
+        let dir = manifest.parent().and_then(|dir| dir.canonicalize().ok()).with_context(lacks)?;
+        let all = package["targets"].as_array().with_context(lacks)?;
+        let is_bin = |t: &serde_json::Value| t["kind"][0] == "bin";
+        let is_lib = |t: &serde_json::Value| !is_bin(t) && !["test", "bench", "example", "custom-build"].iter().any(|k| t["kind"][0] == *k);
+        let crate_name = |t: &serde_json::Value| t["name"].as_str().unwrap_or_default().replace('-', "_");
+        let hidden = |bin: &serde_json::Value| is_bin(bin) && all.iter().any(|t| is_lib(t) && crate_name(t) == crate_name(bin));
+        let (mut targets, mut others) = (Vec::new(), Vec::new());
+        for target in all {
+            let src = PathBuf::from(text(target, "src_path")?);
+            // One that isn't there fails in cargo.
+            let src = src.canonicalize().unwrap_or(src);
+            if target["doc"] == true && !hidden(target) {
+                let kind = if is_lib(target) { "lib" } else { target["kind"][0].as_str().unwrap_or_default() };
+                targets.push(Target {
+                    label: format!("{kind} {}", text(target, "name")?),
+                    crate_name: crate_name(target),
+                    program: target["crate_types"][0] == "bin",
+                    host_only: target["kind"][0] == "proc-macro",
+                    src,
+                });
+            } else if !is_bin(target) && !is_lib(target) {
+                others.push(src);
+            }
+        }
+        let reads = list(&package["metadata"], "reads", &["reads"], &manifest)?;
+        packages.push(Documentable { id: text(package, "id")?, name: text(package, "name")?, dir, reads, targets, others });
+    }
+    let target: PathBuf = meta["target_directory"].as_str().with_context(lacks)?.into();
+    let build = meta["build_directory"].as_str().map_or_else(|| target.clone(), PathBuf::from);
+    Ok(Documents { target, build, packages })
 }
 
 /// The workspace root and its `[workspace.metadata]`, as cargo reads them. Nothing is resolved, so no lockfile is written.
 pub(crate) fn workspace_metadata() -> anyhow::Result<(PathBuf, serde_json::Value)> {
-    let out = cargo()
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .context("start cargo")?;
-    anyhow::ensure!(out.status.success(), "can't tell, the workspace doesn't load");
-    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).context("can't tell, cargo metadata printed something else")?;
+    let meta = metadata()?;
     let root = meta["workspace_root"].as_str().context("can't tell, cargo metadata lacks a field")?;
     Ok((PathBuf::from(root), meta["metadata"].clone()))
 }
@@ -530,7 +615,7 @@ pub(crate) struct Workspace {
     ignore: Vec<String>,
     /// The list of each package that has one, by index and from its directory.
     reads: Vec<(usize, Vec<String>)>,
-    host: String,
+    pub(crate) host: String,
     pub(crate) all_features: bool,
 }
 
@@ -589,8 +674,9 @@ impl Workspace {
     }
 }
 
-/// `top` is the git top level: the lists in a manifest outside it are for another repository.
-pub(crate) fn workspace(top: &Path, all_features: bool) -> anyhow::Result<Workspace> {
+/// `top` is the git top level: the lists in a manifest outside it are for another repository. The graph is this platform's, and
+/// of `others` too.
+pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> anyhow::Result<Workspace> {
     let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").stdin(Stdio::null()).output();
     let rustc = rustc.context("start rustc")?;
     let version = String::from_utf8_lossy(&rustc.stdout);
@@ -599,6 +685,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool) -> anyhow::Result<Worksp
     // Resolving can write `Cargo.lock`, so this runs before the changed files are listed.
     let out = cargo()
         .args(["metadata", "--format-version", "1", "--filter-platform", host])
+        .args(others.iter().flat_map(|other| ["--filter-platform", other]))
         .args(all_features.then_some("--all-features"))
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
