@@ -9,47 +9,190 @@
 //!   every lint runs, and nothing is written but the dep-info.
 //! - **Both lint sets.** Once as cargo asked and once more with `--document-private-items`, at the same time: the second
 //!   lints the docs of private items too. A diagnostic both report is printed once.
-//! - **Reuse.** A crate that passed is recorded under a key of the toolchain, rustdoc's arguments and the bytes of each
-//!   crate it was given, with every file and environment variable it read (its dep-info), and answers at once while
-//!   they are the same, even when a checkout made every mtime new, which is all cargo looks at.
+//! - **Reuse.** A crate that passed is recorded, and answers at once while the record holds, even when a checkout made every
+//!   mtime new, which is all cargo looks at.
+//!
+//! # When it may say "passed"
+//!
+//! Only when every documented target of every crate the change reaches (`affected`'s answer, with its limits), or of every
+//! crate that was named, has *in this run* said one of:
+//!
+//! 1. **Linted now.** Both passes ended with 0, both read the same bytes of every file, and those are the bytes on disk after
+//!    the passes.
+//! 2. **Recorded.** An earlier run was such a pass, with the same rustdoc, the same arguments (features, `--cfg`s, lint levels
+//!    and target are among them) and the same bytes of every crate it was given, and every file and environment variable that
+//!    pass read is as it was then. So is what the crate's `reads` lists, and no file was added that rustc would now take for one
+//!    of the crate's modules.
+//!
+//! And, with a base, only when each changed file is in a crate that was linted, and a changed source file was read by one of
+//! the passes. Anything else is "can't tell" (125) with its reason: a crate with nothing to document, a target that cargo left
+//! out, a crate that doesn't compile below one of them, a file that changed while it was read, cargo or rustdoc ending some other
+//! way. A lint that fails is 1, whatever else can't be told. What holds each part up:
+//!
+//! - **Cargo doesn't answer for rustdoc.** It would call a crate fresh by mtimes, and by what `cargo doc` did with the same
+//!   flags, which is one pass and not two. So each run has a `--cfg` of its own in `RUSTDOCFLAGS` ([`RUN_CFG`], which the
+//!   wrapper takes out again): cargo then starts the wrapper for every crate, every time, and each leaves a [`Report`]. Cargo has
+//!   one fingerprint for both, so nothing piles up, and the next `cargo doc` renders again what was linted here. The pages of the
+//!   last one stay until then: this cargo has a target directory of its own, and shares only the build directory.
+//! - **No mtime says that a file is the same.** rustc's dep-info has the SHA-256 of each module as it was read. What a macro
+//!   such as `include_str!` read is hashed only when the dep-info is written, so such a file also has to be older than the pass,
+//!   by its ctime, which nobody can set back, with [`SETTLED`] for a clock that counts in seconds. If it isn't, the
+//!   crate is linted once more, with the file's hash taken before.
+//! - **No more than `cargo doc` would pass.** The output needs `RUSTC_BOOTSTRAP`, which would also let `#![feature]` through on a
+//!   stable toolchain, so no feature is allowed there.
+//!
+//! What it can't see: a file that a macro reads without telling rustc, unless `reads` names it (cargo can't see it either), and a
+//! whole directory swapped for another while a file in it is read by `include_str!`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use serde_json::Value;
 
-/// The environment variable that makes `one-unit` act as `rustdoc` for cargo, set only on the cargo it starts.
+use crate::repo::{Documentable, Documents};
+use crate::sha256;
+
+/// The environment variable that makes `one-unit` act as `rustdoc` for cargo, set only on the cargo it starts. It names the
+/// directory of the run ([`RunDir`]).
 pub(crate) const WRAP_ENV: &str = "ONE_UNIT_RUSTDOC_WRAPPER";
 
-/// Bumped when what a record means changes, so older ones are never read.
-const RECORD_VERSION: &str = "1";
+/// The `--cfg` that is different in each run. Only cargo sees it.
+const RUN_CFG: &str = "one_unit_run";
 
-/// Runs `cargo doc --no-deps` on `packages` with `extra` cargo arguments, as above. Whether it passed.
-pub(crate) fn run(packages: &[String], extra: &[OsString]) -> anyhow::Result<bool> {
+/// Bumped when what a record means changes, so older ones are never read.
+const RECORD_VERSION: &str = "2";
+
+/// How long before a pass a file must have been left alone to count as not touched since: more than the second that some file
+/// systems count in.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// What one documented target came to. A wrapper that can't even say this leaves no report, and fails.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Report {
+    /// The target's root file, canonical.
+    pub(crate) src: PathBuf,
+    pub(crate) outcome: Outcome,
+    /// Every file rustdoc read for it, absolute. Empty unless it passed.
+    pub(crate) read: Vec<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Passed,
+    Failed,
+    Unsettled,
+}
+
+impl Outcome {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Unsettled => "unsettled",
+        }
+    }
+}
+
+/// The directory a run and its wrappers talk through: `run.json` for them, and a report from each. Gone when this is dropped.
+struct RunDir(PathBuf);
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// Runs `cargo doc --no-deps` on `packages` with `extra` cargo arguments, as above: whether cargo passed, and the reports.
+pub(crate) fn run(packages: &[String], extra: &[OsString], documents: &Documents) -> anyhow::Result<(bool, Vec<Report>)> {
     let exe = std::env::current_exe().context("can't tell, can't find one-unit's own path")?;
+    let nonce = format!("{:016x}", RandomState::new().build_hasher().finish());
+    let ours = documents.target.join("one-unit-rustdoc");
+    let dir = RunDir(ours.join(format!("run-{nonce}")));
+    std::fs::create_dir_all(&dir.0).with_context(|| format!("can't tell, can't create {}", dir.0.display()))?;
+    let reads: BTreeMap<String, &Vec<String>> =
+        documents.packages.iter().filter(|p| !p.reads.is_empty()).map(|p| (p.dir.display().to_string(), &p.reads)).collect();
+    let told = serde_json::json!({ "rustdoc": std::env::var("RUSTDOC").ok(), "reads": reads });
+    std::fs::write(dir.0.join("run.json"), told.to_string()).context("can't tell, can't write to the target directory")?;
+
     let mut cmd = crate::cargo();
     cmd.args(["doc", "--no-deps", "--keep-going"]);
     for package in packages {
         cmd.args(["-p", package]);
     }
-    cmd.args(extra).env("RUSTDOC", exe).env(WRAP_ENV, "1").env("RUSTDOCFLAGS", "-D warnings");
-    Ok(cmd.stdin(Stdio::null()).status().context("start cargo")?.success())
+    cmd.args(extra).env("RUSTDOC", exe).env(WRAP_ENV, &dir.0);
+    // Cargo reads this one first, and then not ours.
+    cmd.env_remove("CARGO_ENCODED_RUSTDOCFLAGS").env("RUSTDOCFLAGS", format!("-D warnings --cfg {RUN_CFG}=\"{nonce}\""));
+    // Cargo removes the pages of a crate before it starts rustdoc: not the user's. What it builds for them is shared.
+    cmd.env("CARGO_TARGET_DIR", ours.join("target")).env("CARGO_BUILD_BUILD_DIR", &documents.build);
+    let passed = cmd.stdin(Stdio::null()).status().context("start cargo")?.success();
+
+    let mut reports = Vec::new();
+    for entry in std::fs::read_dir(&dir.0).context("can't tell, can't read the reports")? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "report") {
+            let text = std::fs::read_to_string(&path).context("can't tell, can't read a report")?;
+            reports.push(Report::read(&text).context("can't tell, a report isn't one")?);
+        }
+    }
+    Ok((passed, reports))
+}
+
+/// The answer for `packages` from what cargo and the wrappers said: whether every lint passed, or why that can't be told.
+pub(crate) fn verdict(cargo_passed: bool, reports: &[Report], packages: &[&Documentable]) -> Result<bool, String> {
+    if reports.iter().any(|r| r.outcome == Outcome::Failed) {
+        return Ok(false);
+    }
+    if !cargo_passed {
+        return Err("cargo failed, and not on a doc lint: see above".to_owned());
+    }
+    let mut reasons = Vec::new();
+    for package in packages {
+        if package.targets.is_empty() {
+            reasons.push(format!("cargo documents nothing of {}", package.name));
+        }
+        for (name, src) in &package.targets {
+            match reports.iter().find(|r| r.src == *src).map(|r| &r.outcome) {
+                Some(Outcome::Passed) => {}
+                Some(_) => reasons.push(format!("files of {name} changed while it was linted")),
+                None => reasons.push(format!("cargo didn't document {name} of {} (a feature it requires is off?)", package.name)),
+            }
+        }
+    }
+    if reasons.is_empty() { Ok(true) } else { Err(reasons.join("; ")) }
+}
+
+impl Report {
+    fn read(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let outcome = [Outcome::Passed, Outcome::Failed, Outcome::Unsettled].into_iter().find(|o| value["outcome"] == o.name())?;
+        let read = value["read"].as_array()?.iter().map(|f| f.as_str().map(PathBuf::from)).collect::<Option<_>>()?;
+        Some(Self { src: value["src"].as_str()?.into(), outcome, read })
+    }
+
+    fn text(&self) -> String {
+        serde_json::json!({ "src": self.src, "outcome": self.outcome.name(), "read": self.read }).to_string()
+    }
 }
 
 /// What `one-unit` does when cargo runs it as `rustdoc`; `None` when it isn't ([`WRAP_ENV`] is not set).
 pub(crate) fn wrapper() -> Option<u8> {
-    std::env::var_os(WRAP_ENV)?;
+    let run = PathBuf::from(std::env::var_os(WRAP_ENV)?);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let text: Option<Vec<String>> = args.iter().map(|a| a.to_str().map(str::to_owned)).collect();
-    let code = match text {
-        Some(text) if text.iter().any(|a| a == "--crate-name") => wrap(&text),
+    let code = told(&run).and_then(|told| {
+        let rustdoc = told["rustdoc"].as_str().unwrap_or("rustdoc");
+        if args.iter().any(|a| a == "--crate-name") {
+            let text = args.iter().map(|a| a.to_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+            return wrap(rustdoc, &text.context("an argument for rustdoc isn't UTF-8")?, &run, &told);
+        }
         // `rustdoc -vV`, and anything this doesn't know: the real one, as it was asked.
-        _ => real(&args).status().map(|s| s.code().unwrap_or(1)).map_err(anyhow::Error::from),
-    };
+        Ok(real(rustdoc, &args).status().context("start rustdoc")?.code().unwrap_or(2))
+    });
     Some(match code {
         Ok(code) => u8::try_from(code).unwrap_or(1),
         Err(error) => {
@@ -59,11 +202,16 @@ pub(crate) fn wrapper() -> Option<u8> {
     })
 }
 
+fn told(run: &Path) -> anyhow::Result<Value> {
+    let text = std::fs::read_to_string(run.join("run.json")).context("can't read what the run is")?;
+    serde_json::from_str(&text).context("can't read what the run is")
+}
+
 /// The real rustdoc, without this wrapper's variable so nothing it starts is a wrapper too.
-fn real(args: &[OsString]) -> Command {
-    let mut rustdoc = Command::new("rustdoc");
-    rustdoc.args(args).env_remove(WRAP_ENV).stdin(Stdio::null());
-    rustdoc
+fn real(rustdoc: &str, args: &[OsString]) -> Command {
+    let mut cmd = Command::new(rustdoc);
+    cmd.args(args).env_remove(WRAP_ENV).stdin(Stdio::null());
+    cmd
 }
 
 /// How one `rustdoc` ended.
@@ -73,57 +221,112 @@ struct Pass {
     stderr: String,
 }
 
-/// One crate: its lints in both sets, or the record that it passed.
-fn wrap(args: &[String]) -> anyhow::Result<i32> {
-    let cache = out_dir(args).and_then(|out| out.parent().map(|dir| dir.join("one-unit-rustdoc")));
-    let version = String::from_utf8_lossy(&real(&[OsString::from("-vV")]).output().context("start rustdoc")?.stdout).into_owned();
+/// One crate: its lints in both sets, or the record that it passed. Reports which.
+fn wrap(rustdoc: &str, args: &[String], run: &Path, told: &Value) -> anyhow::Result<i32> {
+    let args = &without_run(args);
+    let version = real(rustdoc, &["-vV".into()]).output().context("start rustdoc")?;
+    anyhow::ensure!(version.status.success(), "rustdoc doesn't say its version");
+    let version = String::from_utf8_lossy(&version.stdout);
     let key = key(args, &version);
-    if let Some(cache) = &cache
-        && fresh(&cache.join(&key))
-    {
+    // Beside the run, so that `cargo clean` takes the records with it.
+    let cache = run.parent().context("the run has no directory")?;
+
+    let root = root_file(args).context("cargo named no file to document")?;
+    let src = Path::new(root).canonicalize().with_context(|| format!("can't find {root}"))?;
+    let here = std::env::current_dir().context("no current directory")?;
+    let report = |outcome: Outcome, files: &[String]| {
+        let report = Report { src: src.clone(), outcome, read: files.iter().map(|f| here.join(f)).collect() };
+        std::fs::write(run.join(format!("{key}.report")), report.text()).context("can't write the report")
+    };
+    let package = std::env::var("CARGO_MANIFEST_DIR").context("cargo named no package")?;
+    // As the run wrote it: canonical.
+    let package = Path::new(&package).canonicalize().context("can't find the package")?;
+    let listed: Vec<PathBuf> = told["reads"][&*package.to_string_lossy()]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|path| Some(package.join(path.as_str()?)))
+        .collect();
+
+    let record = cache.join(&key);
+    if let Some(files) = fresh(&record, &listed) {
+        report(Outcome::Passed, &files)?;
         return Ok(0);
     }
-    if let Some(dir) = &cache {
-        std::fs::create_dir_all(dir).with_context(|| format!("can't tell, can't create {}", dir.display()))?;
-    }
-    let scratch = |name: &str| cache.as_ref().map(|dir| dir.join(format!("scratch-{key}-{name}")));
-    let depfile = scratch("plain.d");
-    let private = args.iter().any(|a| a == "--document-private-items");
-    let died = || anyhow::anyhow!("a rustdoc thread panicked");
-    let (plain, with_private) = std::thread::scope(|scope| {
-        let one = scope.spawn(|| one_pass(args, scratch("plain").as_deref(), depfile.as_deref(), false));
-        let two = (!private).then(|| scope.spawn(|| one_pass(args, scratch("private").as_deref(), None, true)));
-        (one.join().unwrap_or_else(|_| Err(died())), two.map(|t| t.join().unwrap_or_else(|_| Err(died()))))
-    });
-    let (plain, with_private) = (plain?, with_private.transpose()?);
-    for name in ["plain", "private"] {
-        if let Some(dir) = scratch(name) {
-            drop(std::fs::remove_dir_all(dir));
+
+    // rustc's own features need no permission on a toolchain that has them anyway.
+    let nightly = ["-nightly", "-dev"].iter().any(|channel| version.lines().next().is_some_and(|line| line.contains(channel)));
+    let stable = !nightly && std::env::var_os("RUSTC_BOOTSTRAP").is_none();
+    let mut before = None;
+    // A second time for a file that may have changed while it was read: now what it held before is known.
+    for _ in 0..2 {
+        let listed_before = listing(&listed);
+        let start = SystemTime::now();
+        let (passes, depfiles) = both(rustdoc, args, &run.join(&key), stable)?;
+        let passes: Vec<&Pass> = passes.iter().collect();
+        let (stdout, stderr) = merge(&passes);
+        let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
+        if code != 0 {
+            print!("{stdout}");
+            eprint!("{stderr}");
+            // Another code is rustdoc itself that broke, and that says nothing of the crate.
+            if passes.iter().any(|p| p.code == 1) {
+                report(Outcome::Failed, &[])?;
+            }
+            return Ok(code);
         }
+        let mut seen = Seen::default();
+        for depfile in &depfiles {
+            seen.read(&std::fs::read_to_string(depfile).context("can't read rustdoc's dep-info")?);
+        }
+        let now = Disk::read(&seen, root);
+        if seen.settled(&now, before.as_ref(), start) && listing(&listed) == listed_before {
+            print!("{stdout}");
+            eprint!("{stderr}");
+            // A record that can't be written only means the next run lints this crate again.
+            drop(write_record(&record, &seen, &now, &listed_before));
+            report(Outcome::Passed, &seen.files.keys().cloned().collect::<Vec<_>>())?;
+            return Ok(0);
+        }
+        before = Some(now);
     }
-    let passes: Vec<&Pass> = std::iter::once(&plain).chain(with_private.as_ref()).collect();
-    let (stdout, stderr) = merge(&passes);
-    print!("{stdout}");
-    eprint!("{stderr}");
-    let code = passes.iter().map(|p| p.code).find(|c| *c != 0).unwrap_or(0);
-    if code == 0
-        && let (Some(cache), Some(depfile)) = (&cache, &depfile)
-    {
-        // A record that can't be written only means the next run lints this crate again.
-        drop(record(&cache.join(&key), depfile));
-        drop(std::fs::remove_file(depfile));
-    }
-    Ok(code)
+    report(Outcome::Unsettled, &[])?;
+    Ok(0)
 }
 
-/// The directory cargo gave rustdoc for its HTML.
-fn out_dir(args: &[String]) -> Option<PathBuf> {
-    let at = args.iter().position(|a| a == "-o" || a == "--out-dir")?;
-    args.get(at.checked_add(1)?).map(PathBuf::from)
+/// Both passes at the same time, or one if cargo's arguments already ask for the private items, and the dep-info of each.
+fn both(rustdoc: &str, args: &[String], scratch: &Path, stable: bool) -> anyhow::Result<(Vec<Pass>, Vec<PathBuf>)> {
+    let private = args.iter().any(|a| a == "--document-private-items");
+    let kinds = if private { &[false][..] } else { &[false, true] };
+    let passes = std::thread::scope(|scope| {
+        let started: Vec<_> = kinds
+            .iter()
+            .map(|&private| {
+                let out = scratch.with_extension(if private { "private" } else { "plain" });
+                scope.spawn(move || one_pass(rustdoc, args, &out, private, stable))
+            })
+            .collect();
+        started.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a rustdoc thread panicked")))).collect::<Vec<_>>()
+    });
+    let passes: Vec<(Pass, PathBuf)> = passes.into_iter().collect::<anyhow::Result<_>>()?;
+    Ok(passes.into_iter().unzip())
+}
+
+/// cargo's arguments without [`RUN_CFG`].
+fn without_run(args: &[String]) -> Vec<String> {
+    let ours = |arg: &String| arg.strip_prefix(RUN_CFG).is_some_and(|rest| rest.starts_with('='));
+    let drop = |i: usize| ours(&args[i]) || (args[i] == "--cfg" && args.get(i + 1).is_some_and(ours));
+    (0..args.len()).filter(|&i| !drop(i)).map(|i| args[i].clone()).collect()
+}
+
+/// The target's root file: cargo puts it behind the crate's name.
+fn root_file(args: &[String]) -> Option<&str> {
+    let at = args.iter().position(|a| a == "--crate-name")?;
+    args.get(at.checked_add(2)?).map(String::as_str).filter(|root| !root.starts_with('-'))
 }
 
 /// rustdoc's arguments for one pass: cargo's, with the output elsewhere and nothing rendered.
-fn pass_args(args: &[String], out: Option<&Path>, depfile: Option<&Path>, private: bool) -> Vec<String> {
+fn pass_args(args: &[String], out: &Path, private: bool, stable: bool) -> Vec<String> {
     let mut given = Vec::with_capacity(args.len() + 8);
     let mut skip = false;
     for arg in args {
@@ -138,28 +341,38 @@ fn pass_args(args: &[String], out: Option<&Path>, depfile: Option<&Path>, privat
     }
     given.extend(["-Zunstable-options", "--output-format", "json"].map(str::to_owned));
     // With only dep-info to emit, rustdoc still checks everything and writes nothing else.
-    given.push(match depfile {
-        Some(file) => format!("--emit=dep-info={}", file.display()),
-        None => "--emit=dep-info=/dev/null".to_owned(),
-    });
-    if let Some(out) = out {
-        given.extend(["-o".to_owned(), out.display().to_string()]);
+    given.push(format!("--emit=dep-info={}", depfile(out).display()));
+    given.push("-Zchecksum-hash-algorithm=sha256".to_owned());
+    if stable {
+        given.push("-Zallow-features=".to_owned());
     }
+    given.extend(["-o".to_owned(), out.display().to_string()]);
     if private {
         given.push("--document-private-items".to_owned());
     }
     given
 }
 
-fn one_pass(args: &[String], out: Option<&Path>, depfile: Option<&Path>, private: bool) -> anyhow::Result<Pass> {
-    let given: Vec<OsString> = pass_args(args, out, depfile, private).into_iter().map(OsString::from).collect();
+fn depfile(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".d");
+    name.into()
+}
+
+fn one_pass(rustdoc: &str, args: &[String], out: &Path, private: bool, stable: bool) -> anyhow::Result<(Pass, PathBuf)> {
+    let given: Vec<OsString> = pass_args(args, out, private, stable).into_iter().map(OsString::from).collect();
     // Flags that aren't stable, on the stable toolchain the repository pins.
-    let out = real(&given).env("RUSTC_BOOTSTRAP", "1").output().context("start rustdoc")?;
-    Ok(Pass {
-        code: out.status.code().unwrap_or(1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    })
+    let ended = real(rustdoc, &given).env("RUSTC_BOOTSTRAP", "1").output().context("start rustdoc")?;
+    // It can't hash an included file with a space in its name, and says so; `Seen` does without.
+    let stderr = String::from_utf8_lossy(&ended.stderr);
+    let stderr = stderr.lines().filter(|line| !line.contains("failed to compute checksum, omitting it from dep-info"));
+    let pass = Pass {
+        // 2, as for this wrapper: killed, which is no answer.
+        code: ended.status.code().unwrap_or(2),
+        stdout: String::from_utf8_lossy(&ended.stdout).into_owned(),
+        stderr: stderr.flat_map(|line| [line, "\n"]).collect(),
+    };
+    Ok((pass, depfile(out)))
 }
 
 /// What a diagnostic is, for printing it once: its lint (or message) and where it points.
@@ -286,65 +499,167 @@ fn key(args: &[String], toolchain: &str) -> String {
     digest(&all)
 }
 
-/// Writes the files and environment variables the crate read, with what they held.
-fn record(path: &Path, depfile: &Path) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(depfile).context("read rustdoc's dep-info")?;
-    let (files, env) = parse_depfile(&text);
-    let mut hashes = BTreeMap::new();
-    for file in files {
-        let hash = hash_file(Path::new(&file)).with_context(|| format!("{file} was read and can't be hashed"))?;
-        hashes.insert(file, Value::from(hash));
+/// What the passes say they read.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Seen {
+    /// Each file, with every SHA-256 that rustc gave for it: none for an included file with a space in its name.
+    files: BTreeMap<String, BTreeSet<String>>,
+    /// Each environment variable, with its value or `null`.
+    env: BTreeMap<String, Value>,
+}
+
+/// What those files are on disk.
+struct Disk {
+    /// Each with its SHA-256. One that can't be read is missing here.
+    files: BTreeMap<String, String>,
+    /// The files that a macro may have read: those named in a string, and all that aren't Rust.
+    included: BTreeSet<String>,
+    /// Where rustc would look for a module besides where it found it (`m.rs`, `m/mod.rs`), and whether a file is there.
+    others: BTreeMap<String, bool>,
+}
+
+impl Disk {
+    fn read(seen: &Seen, root: &str) -> Self {
+        let (mut files, mut names) = (BTreeMap::new(), BTreeSet::new());
+        for file in seen.files.keys() {
+            let Ok(bytes) = std::fs::read(file) else { continue };
+            names.extend(named(&String::from_utf8_lossy(&bytes)));
+            files.insert(file.clone(), sha256::hex(&bytes));
+        }
+        let is_rust = |file: &str| Path::new(file).extension().is_some_and(|e| e == "rs");
+        let by_name = |file: &str| Path::new(file).file_name().is_some_and(|name| names.contains(&*name.to_string_lossy()));
+        let included = seen.files.keys().filter(|f| !is_rust(f) || by_name(f)).cloned().collect();
+        let others = seen.files.keys().filter(|f| *f != root).filter_map(|f| other_place(f)).filter(|f| !seen.files.contains_key(f));
+        Self { files, included, others: others.map(|f| (f.clone(), Path::new(&f).symlink_metadata().is_ok())).collect() }
     }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp, serde_json::json!({ "files": hashes, "env": env }).to_string()).context("write the record")?;
-    std::fs::rename(&temp, path).context("keep the record")?;
-    Ok(())
 }
 
-/// Whether a record exists and everything it names is as it was.
-fn fresh(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
-    let Ok(record) = serde_json::from_str::<Value>(&text) else { return false };
-    let (Some(files), Some(env)) = (record.get("files").and_then(Value::as_object), record.get("env").and_then(Value::as_object)) else {
-        return false;
-    };
-    files.iter().all(|(file, hash)| hash.as_str().is_some_and(|hash| hash_file(Path::new(file)).as_deref() == Some(hash)))
-        && env.iter().all(|(name, value)| std::env::var(name).ok().as_deref() == value.as_str())
-}
-
-/// A Makefile dep-info as rustc writes it: `target: file file ...` (a space in a name as `\ `), a line `file:` for each,
-/// and `# env-dep:NAME=value` for each variable the crate read (without `=value` when it was not set).
-fn parse_depfile(text: &str) -> (Vec<String>, BTreeMap<String, Value>) {
-    let mut files = Vec::new();
-    let mut env = BTreeMap::new();
-    for line in text.lines() {
-        if let Some(var) = line.strip_prefix("# env-dep:") {
-            match var.split_once('=') {
-                Some((name, value)) => env.insert(name.to_owned(), Value::from(value)),
-                None => env.insert(var.to_owned(), Value::Null),
-            };
-        } else if files.is_empty()
-            && let Some((_, deps)) = line.split_once(": ")
-        {
-            let mut current = String::new();
-            let mut chars = deps.chars().peekable();
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' if chars.peek() == Some(&' ') => {
-                        current.push(' ');
-                        chars.next();
-                    }
-                    ' ' if !current.is_empty() => files.push(std::mem::take(&mut current)),
-                    ' ' => {}
-                    c => current.push(c),
+impl Seen {
+    /// Adds a Makefile dep-info as rustc writes it: `target: file file ...` (a space in a name as `\ `), a line `file:` for
+    /// each, `# env-dep:NAME=value` for each variable the crate read (without `=value` when it was not set), and
+    /// `# checksum:sha256=<digest> file_len:<n> <file>`.
+    fn read(&mut self, text: &str) {
+        let mut listed = false;
+        for line in text.lines() {
+            if let Some(var) = line.strip_prefix("# env-dep:") {
+                match var.split_once('=') {
+                    Some((name, value)) => self.env.insert(name.to_owned(), Value::from(value)),
+                    None => self.env.insert(var.to_owned(), Value::Null),
+                };
+            } else if let Some(sum) = line.strip_prefix("# checksum:sha256=") {
+                if let [digest, _, file] = sum.splitn(3, ' ').collect::<Vec<_>>()[..] {
+                    self.files.entry(file.replace("\\ ", " ")).or_default().insert(digest.to_owned());
                 }
-            }
-            if !current.is_empty() {
-                files.push(current);
+            } else if !listed && let Some((_, deps)) = line.split_once(": ") {
+                listed = true;
+                let mut current = String::new();
+                let mut chars = deps.chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' if chars.peek() == Some(&' ') => {
+                            current.push(' ');
+                            chars.next();
+                        }
+                        ' ' if !current.is_empty() => drop(self.files.entry(std::mem::take(&mut current)).or_default()),
+                        ' ' => {}
+                        c => current.push(c),
+                    }
+                }
+                if !current.is_empty() {
+                    self.files.entry(current).or_default();
+                }
             }
         }
     }
-    (files, env)
+
+    /// Whether the passes that began at `start` read what is on disk `now`. `before` is what was there before them, if known.
+    fn settled(&self, now: &Disk, before: Option<&Disk>, start: SystemTime) -> bool {
+        let as_before = |file: &String| before.is_some_and(|b| b.files.get(file) == now.files.get(file));
+        let same = |(file, sums): (&String, &BTreeSet<String>)| {
+            let Some(digest) = now.files.get(file) else { return false };
+            sums.iter().all(|sum| sum == digest)
+                && (!(now.included.contains(file) || sums.is_empty()) || as_before(file) || untouched(Path::new(file), start))
+        };
+        // With a file in both places rustc fails, unless a `#[path]` named one of them. So either it is new, or it was there.
+        let place = |(file, there): (&String, &bool)| !there || before.is_some_and(|b| b.others.get(file) == Some(&true));
+        !self.files.is_empty() && self.files.iter().all(same) && now.others.iter().all(place)
+    }
+}
+
+/// Whether neither the file nor a link to it was written, replaced or given other times since a while before `start`.
+fn untouched(file: &Path, start: SystemTime) -> bool {
+    let times = [std::fs::metadata(file), std::fs::symlink_metadata(file)].map(|m| m.ok().map(|m| m.ctime().max(m.mtime())));
+    times.iter().all(|time| time.is_some_and(|time| long_before(time, start)))
+}
+
+/// Whether `time`, in whole seconds as the coarsest file systems count, is certainly before `start`.
+fn long_before(time: i64, start: SystemTime) -> bool {
+    let limit = start.checked_sub(SETTLED).and_then(|limit| limit.duration_since(SystemTime::UNIX_EPOCH).ok());
+    limit.and_then(|limit| i64::try_from(limit.as_secs()).ok()).is_some_and(|limit| time < limit)
+}
+
+/// The file names at the end of a string in Rust code, such as `"../x/y.rs"`: what a macro or a `#[path]` may read.
+pub(crate) fn named(text: &str) -> BTreeSet<String> {
+    let ends = text.match_indices(".rs\"").map(|(at, end)| &text[..at + end.len() - 1]);
+    ends.filter_map(|text| Some(text[text.rfind(['/', '"', '\\', '\n'])? + 1..].to_owned())).collect()
+}
+
+/// Where else rustc looks for the module in `file`.
+fn other_place(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    let other = if path.file_name()? == "mod.rs" {
+        path.parent()?.with_extension("rs")
+    } else if path.extension()? == "rs" {
+        path.with_extension("").join("mod.rs")
+    } else {
+        return None;
+    };
+    other.to_str().map(str::to_owned)
+}
+
+/// The digest of everything at and below these paths: names, links and bytes.
+fn listing(paths: &[PathBuf]) -> String {
+    let mut all = String::new();
+    let mut queue: Vec<PathBuf> = paths.to_vec();
+    while let Some(path) = queue.pop() {
+        // A link in a directory isn't followed, as in `affected`; the path that is listed is.
+        let is_link = !paths.contains(&path) && path.is_symlink();
+        let what = if is_link {
+            std::fs::read_link(&path).map_or_default(|to| to.display().to_string())
+        } else if let Ok(entries) = std::fs::read_dir(&path) {
+            let mut below: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            below.sort();
+            queue.extend(below);
+            "directory".to_owned()
+        } else {
+            hash_file(&path).unwrap_or_else(|| "missing".to_owned())
+        };
+        all.push_str(&format!("{}\0{what}\0", path.display()));
+    }
+    digest(all.as_bytes())
+}
+
+/// Writes what a pass that settled read, with what it held.
+fn write_record(path: &Path, seen: &Seen, now: &Disk, listed: &str) -> anyhow::Result<()> {
+    let absent: Vec<&String> = now.others.iter().filter(|(_, there)| !**there).map(|(file, _)| file).collect();
+    let record = serde_json::json!({ "files": now.files, "env": seen.env, "absent": absent, "listed": listed });
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temp, record.to_string()).context("write the record")?;
+    std::fs::rename(&temp, path).context("keep the record")
+}
+
+/// The files the record names, if there is one and everything in it is as it was.
+fn fresh(path: &Path, listed: &[PathBuf]) -> Option<Vec<String>> {
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let files = record["files"].as_object()?;
+    let same = |(file, digest): (&String, &Value)| std::fs::read(file).is_ok_and(|bytes| *digest == *sha256::hex(&bytes));
+    let set = |(name, value): (&String, &Value)| std::env::var_os(name) == value.as_str().map(OsString::from);
+    let holds = !files.is_empty()
+        && record["absent"].as_array()?.iter().all(|f| f.as_str().is_some_and(|f| Path::new(f).symlink_metadata().is_err()))
+        && record["env"].as_object()?.iter().all(set)
+        && files.iter().all(same)
+        && record["listed"] == *listing(listed);
+    holds.then(|| files.keys().cloned().collect())
 }
 
 #[cfg(test)]
@@ -406,14 +721,26 @@ mod tests {
             ["--edition=2024", "--crate-name", "a", "src/lib.rs", "-o", "/t/doc", "-L", "dependency=/t/deps", "--cfg", "x"]
                 .map(str::to_owned)
                 .to_vec();
-        let plain = pass_args(&args, Some(Path::new("/t/one-unit-rustdoc/s")), Some(Path::new("/t/s.d")), false);
+        let plain = pass_args(&args, Path::new("/t/run/k.plain"), false, true);
         assert_eq!(plain.iter().filter(|a| *a == "-o").count(), 1);
         assert!(!plain.contains(&"/t/doc".to_owned()), "{plain:?}");
-        assert!(plain.contains(&"--emit=dep-info=/t/s.d".to_owned()) && plain.contains(&"json".to_owned()), "{plain:?}");
+        assert!(plain.contains(&"--emit=dep-info=/t/run/k.plain.d".to_owned()) && plain.contains(&"json".to_owned()), "{plain:?}");
         assert!(!plain.contains(&"--document-private-items".to_owned()));
         assert!(plain.contains(&"dependency=/t/deps".to_owned()), "-L stays, the dependencies are looked for there");
-        let private = pass_args(&args, None, None, true);
-        assert!(private.contains(&"--document-private-items".to_owned()) && !private.contains(&"-o".to_owned()), "{private:?}");
+        assert!(plain.contains(&"-Zallow-features=".to_owned()), "`#![feature]` fails on stable, as in cargo doc");
+        let private = pass_args(&args, Path::new("/t/run/k.private"), true, false);
+        assert!(private.contains(&"--document-private-items".to_owned()), "{private:?}");
+        assert!(!private.iter().any(|a| a.starts_with("-Zallow-features")), "a nightly has its features: {private:?}");
+    }
+
+    #[test]
+    fn rustdoc_never_sees_the_flag_of_the_run() {
+        let args =
+            |cfg: &[&str]| [&["--crate-name", "a", "src/lib.rs"][..], cfg].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let run = args(&["-D", "warnings", "--cfg", "one_unit_run=\"1f\"", "--cfg", "x"]);
+        assert_eq!(without_run(&run), args(&["-D", "warnings", "--cfg", "x"]));
+        assert_eq!(root_file(&run), Some("src/lib.rs"));
+        assert_eq!(root_file(&args(&[])[..2]), None);
     }
 
     #[test]
@@ -432,12 +759,94 @@ mod tests {
     }
 
     #[test]
-    fn dep_info_names_the_files_and_variables_a_crate_read() {
-        let text =
-            "/t/a.json: src/lib.rs src/my\\ mod.rs\n\nsrc/lib.rs:\nsrc/my\\ mod.rs:\n# env-dep:CARGO_PKG_NAME=a\n# env-dep:UNSET_ONE\n";
-        let (files, env) = parse_depfile(text);
-        assert_eq!(files, ["src/lib.rs", "src/my mod.rs"]);
-        assert_eq!(env.get("CARGO_PKG_NAME"), Some(&Value::from("a")));
-        assert_eq!(env.get("UNSET_ONE"), Some(&Value::Null));
+    fn dep_info_names_the_files_and_variables_a_crate_read_and_their_hashes() {
+        let text = "/t/a.json: src/lib.rs src/my\\ mod.rs\n\nsrc/lib.rs:\nsrc/my\\ mod.rs:\n# env-dep:CARGO_PKG_NAME=a\n\
+                    # env-dep:UNSET_ONE\n# checksum:sha256=1f file_len:7 src/lib.rs\n";
+        let mut seen = Seen::default();
+        seen.read(text);
+        // The other pass read other bytes.
+        seen.read("/t/b.json: src/lib.rs\n\n# checksum:sha256=2f file_len:7 src/lib.rs\n# checksum:sha256=3f file_len:7 src/my\\ mod.rs\n");
+        let sums = |sums: &[&str]| sums.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(seen.files, BTreeMap::from([("src/lib.rs".into(), sums(&["1f", "2f"])), ("src/my mod.rs".into(), sums(&["3f"]))]));
+        assert_eq!(seen.env.get("CARGO_PKG_NAME"), Some(&Value::from("a")));
+        assert_eq!(seen.env.get("UNSET_ONE"), Some(&Value::Null));
+    }
+
+    /// Files that aren't there, so none is untouched: only what rustc said, or what was there before, vouches for one.
+    #[test]
+    fn a_pass_settles_only_on_the_bytes_it_read() {
+        let map = |of: &[(&str, &str)]| of.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<BTreeMap<_, _>>();
+        let seen = |of: &[(&str, &[&str])]| Seen {
+            files: of.iter().map(|(file, sums)| ((*file).to_owned(), sums.iter().map(|s| (*s).to_owned()).collect())).collect(),
+            env: BTreeMap::new(),
+        };
+        let disk = |files: &[(&str, &str)], included: &[&str], others: &[(&str, bool)]| Disk {
+            files: map(files),
+            included: included.iter().map(|f| (*f).to_owned()).collect(),
+            others: others.iter().map(|(f, there)| ((*f).to_owned(), *there)).collect(),
+        };
+        let start = SystemTime::now();
+        let one = seen(&[("no/lib.rs", &["1"])]);
+        assert!(one.settled(&disk(&[("no/lib.rs", "1")], &[], &[]), None, start));
+        assert!(!one.settled(&disk(&[("no/lib.rs", "2")], &[], &[]), None, start), "changed after it was read");
+        assert!(!one.settled(&disk(&[], &[], &[]), None, start), "gone");
+        assert!(!seen(&[("no/lib.rs", &["1", "2"])]).settled(&disk(&[("no/lib.rs", "2")], &[], &[]), None, start), "between the passes");
+        assert!(!Seen::default().settled(&disk(&[], &[], &[]), None, start), "nothing was read");
+        // An included file is hashed after it was read, so its hash alone says nothing.
+        let included = disk(&[("no/a.md", "1")], &["no/a.md"], &[]);
+        for sums in [&["1"][..], &[]] {
+            let seen = seen(&[("no/a.md", sums)]);
+            assert!(!seen.settled(&included, None, start));
+            assert!(seen.settled(&included, Some(&included), start));
+            assert!(!seen.settled(&included, Some(&disk(&[("no/a.md", "0")], &[], &[])), start));
+        }
+        // A second file for a module: new, or there all along.
+        let twice = disk(&[("no/lib.rs", "1")], &[], &[("no/lib/mod.rs", true)]);
+        assert!(!one.settled(&twice, None, start));
+        assert!(one.settled(&twice, Some(&twice), start));
+    }
+
+    #[test]
+    fn a_time_just_before_the_pass_does_not_count_as_before_it() {
+        // Written at 100.9 s, on a file system that says 100, and the pass began at 100.5 s.
+        let start = SystemTime::UNIX_EPOCH + Duration::from_millis(100_500);
+        for (time, before) in [(200, false), (101, false), (100, false), (98, false), (96, true)] {
+            assert_eq!(long_before(time, start), before, "{time}");
+        }
+    }
+
+    #[test]
+    fn a_string_that_ends_in_a_rust_file_names_it() {
+        let names = named("#[path = \"../tests/shared.rs\"] mod s; include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\")); \"x.rs\" see y.rs\"");
+        assert_eq!(names.into_iter().collect::<Vec<_>>(), [" see y.rs", "gen.rs", "shared.rs", "x.rs"].map(str::to_owned).to_vec());
+        assert_eq!(other_place("a/src/m.rs").as_deref(), Some("a/src/m/mod.rs"));
+        assert_eq!(other_place("a/src/m/mod.rs").as_deref(), Some("a/src/m.rs"));
+        assert_eq!(other_place("a/README.md"), None);
+    }
+
+    #[test]
+    fn it_passes_only_when_every_documented_target_said_so() {
+        let package = |name: &str, targets: &[&str]| Documentable {
+            id: name.into(),
+            name: name.into(),
+            dir: "/w".into(),
+            reads: vec![],
+            targets: targets.iter().map(|t| ((*t).to_owned(), PathBuf::from(t))).collect(),
+            others: vec![],
+        };
+        let report = |src: &str, outcome: Outcome| Report { src: src.into(), outcome, read: vec!["/w/x.rs".into()] };
+        let (a, t) = (package("a", &["lib a", "bin b"]), package("t", &[]));
+        let both = [report("lib a", Outcome::Passed), report("bin b", Outcome::Passed)];
+        assert_eq!(verdict(true, &both, &[&a]), Ok(true));
+        assert!(verdict(true, &both[..1], &[&a]).unwrap_err().contains("cargo didn't document bin b of a"));
+        assert!(verdict(true, &both, &[&a, &t]).unwrap_err().contains("cargo documents nothing of t"));
+        assert!(verdict(false, &both, &[&a]).unwrap_err().contains("not on a doc lint"));
+        assert!(verdict(true, &[report("lib a", Outcome::Unsettled), report("bin b", Outcome::Passed)], &[&a]).is_err());
+        assert_eq!(verdict(false, &[report("lib a", Outcome::Failed)], &[&a, &t]), Ok(false), "a failure is one, whatever else");
+        for outcome in [Outcome::Passed, Outcome::Failed, Outcome::Unsettled] {
+            let report = report("lib a", outcome);
+            assert_eq!(Report::read(&report.text()), Some(report));
+        }
+        assert_eq!(Report::read("{}"), None);
     }
 }

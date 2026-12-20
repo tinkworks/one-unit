@@ -17,6 +17,8 @@ Runs one test, or lints one crate, and says whether it passed.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.
 - `src/rustdoc.rs`: `rustdoc`: cargo's `RUSTDOC` is this binary, which lints each crate with no output and both lint sets,
   and records the crates that passed. Run by `one-unit rustdoc`; `main` acts as rustdoc first when `ONE_UNIT_RUSTDOC_WRAPPER` is set.
+  Its docs hold the rule for when the command may say "passed": change that first, then the code.
+- `src/sha256.rs`: SHA-256, to compare a file with what rustc says it read. No I/O.
 - `src/range.rs`: what `--range` was given, and the answer from each commit's verdict. No I/O.
 - `src/repo.rs`: the git and cargo facts `affected` needs (changed files, the resolved graph, which source files
   nothing compiled, the features before the change), and the commits and the worktree of `--range`.

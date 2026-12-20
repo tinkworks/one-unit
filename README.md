@@ -336,6 +336,42 @@ changed files are read again.
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.
 
+## Rustdoc
+
+`one-unit rustdoc <base>` answers what `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` would say of the crates a change
+reaches: those [`affected`](#affected) would lint. `-p <crate>` (repeatable) names them instead. Nothing is rendered, so no crate
+waits for the lock on `target/doc`. Each crate is linted as cargo asks and again with `--document-private-items`.
+
+It passes only if every documented target of every such crate was linted in this run, or has a record: an earlier pass by the same
+rustdoc, with the same flags and features, over the same bytes of every file it read. Everything else is 125 with its reason:
+
+- a changed file that no crate it linted covers, as with `affected`: one in no crate (`--ignore` and the
+  [lists](#lists-in-cargotoml) apply), a workspace-wide file, a source file that no documented crate read, because its `mod` is
+  behind a feature that is off or it is in a binary that isn't documented. Tests, benches, examples and build scripts
+  aren't documented, so a change to one needs no answer.
+- a crate that cargo documents nothing of (only tests, or `doc = false`), or a target it left out: a binary whose
+  `required-features` are off, or what `-- --lib` excludes.
+- a crate below that doesn't compile. One that fails its own lints is 1, whatever else can't be told.
+- features that the change turned on or off for a crate it didn't lint.
+- files that changed while they were read, twice in a row.
+
+Limits:
+
+- Code behind a feature that is off isn't linted: `-- --all-features`. With a base, a changed file that such a `mod` leaves out is
+  named, but a change that breaks only such code inside a file that is read passes.
+- A binary with its library's name is never documented by `cargo doc`, nor linted here.
+- `RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTDOCFLAGS` and `build.rustdocflags` are replaced, so a `--cfg docsrs` there is dropped.
+  `RUSTDOC` is used if it is set; `build.rustdoc` isn't.
+- A file that a macro reads without telling rustc isn't seen, nor is it by cargo. `include_str!` tells it, and `reads` in the crate's
+  manifest can name one.
+- An included file that changed in the 3 seconds before a pass is linted twice, as nothing says which bytes were read.
+- The records are in `one-unit-rustdoc` in your target directory, one small file for each crate and set of flags. `cargo clean`
+  removes them. The next `cargo doc` renders the linted crates again; until then their pages stay.
+
+Twelve crates of 200 documented items that use clap, Apple M3 Max busy with other builds (load 27 to 38), 20 December 2026, release
+build, medians of 7 runs of `one-unit rustdoc -p <each>`: 0.46 s when nothing changed, 0.51 s after an edit to one of them. The first
+run in an empty target directory took 3.3 s, and 0.7 s after a `cargo doc`, because it uses what that compiled.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -356,6 +392,8 @@ bad usage.
 signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, a wrong
 list in a `Cargo.toml`, and features at the merge base that can't be read (see above). A step that fails, including a
 changed crate that doesn't build, is 1.
+
+`rustdoc` and `doc` add a crate that cargo documents nothing of, and `rustdoc` the reasons [above](#rustdoc).
 
 `cargo test` exits 0 when a name matches nothing. `one-unit` doesn't. 125 is what `git bisect run` reads as
 "skip this commit", so on a long range this halves its way to the commit that broke a test, in your checkout:
