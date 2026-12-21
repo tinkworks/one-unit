@@ -754,6 +754,36 @@ fn affected_compiles_code_behind_a_feature_only_when_told_to() {
 }
 
 #[test]
+fn affected_wont_pass_a_deleted_file_that_a_mod_behind_a_feature_still_names() {
+    let ws = Ws::new("deleted-mod");
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+    ws.write("lone/src/lib.rs", "#[cfg(feature = \"x\")]\nmod x;\n");
+    ws.write("lone/src/x.rs", "pub fn x() {}\n");
+    ws.write("lone/src/notes.rs", "pub fn notes() {}\n");
+    ws.lock();
+    ws.commit("gated");
+
+    // Nothing compiled the `mod`, and `cargo build --features x` is broken.
+    fs::remove_file(ws.dir.join("lone/src/x.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/x.rs is gone and a `mod`"), "{err}");
+    assert!(last(&err).contains("clippy and test lone"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+
+    // Gone with its `mod`, or never named by one: nothing is left to compile, as before.
+    ws.write("lone/src/lib.rs", "");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    ws.reset();
+    fs::remove_file(ws.dir.join("lone/src/notes.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+}
+
+#[test]
 fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependency() {
     let ws = Ws::new("workspace-deps");
     let root = |deps: &str, rest: &str| {
