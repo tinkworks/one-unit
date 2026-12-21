@@ -181,6 +181,82 @@ pub fn same_lists(old: &str, new: &str, of: &str) -> bool {
     table(old).is_some_and(|old| Some(old) == table(new))
 }
 
+/// The paths in `reads` of `[package.metadata.one-unit]` in a package's `Cargo.toml`, as written, and none if there is no
+/// such table. `None` when the list, or anything that could be a part of it, is in a form not read here: another key in the
+/// table, the table written as dotted keys or inline, a string with an escape, an empty path.
+pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
+    const HEADER: &str = "[package.metadata.one-unit]";
+    let (mut table, mut found, mut value) = (String::new(), None::<Vec<String>>, None::<String>);
+    let mut depth = 0;
+    for line in plain_lines(manifest)? {
+        let bare = line.trim();
+        let continues = depth > 0;
+        depth = nesting(line, depth)?;
+        if let Some(text) = value.as_mut() {
+            text.push('\n');
+            text.push_str(line);
+            if depth == 0 {
+                found = Some(strings(&value.take()?)?);
+            }
+            continue;
+        }
+        if !continues && bare.starts_with('[') {
+            bare.clone_into(&mut table);
+            let ours = |t: &str| !t.starts_with("[workspace") && t.contains("metadata") && t.contains("one-unit");
+            if (table == HEADER && found.is_some()) || (table != HEADER && ours(&table)) {
+                return None;
+            }
+            continue;
+        }
+        if table == HEADER && !continues {
+            let rest = bare.strip_prefix("reads")?.trim_start().strip_prefix('=')?;
+            if found.is_some() {
+                return None;
+            }
+            if depth == 0 {
+                found = Some(strings(rest)?);
+            } else {
+                value = Some(rest.to_owned());
+            }
+            continue;
+        }
+        // A list below `package.metadata` written in another form, or in a table this can't place.
+        let metadata = !table.starts_with("[workspace") && (table.starts_with("[package.metadata") || bare.contains("metadata"));
+        if metadata && bare.contains("one-unit") {
+            return None;
+        }
+    }
+    if value.is_some() || depth > 0 {
+        return None;
+    }
+    Some(found.unwrap_or_default())
+}
+
+/// A TOML array of plain strings, with comments and line breaks between them.
+fn strings(array: &str) -> Option<Vec<String>> {
+    let mut chars = array.trim().strip_prefix('[')?.chars();
+    let (mut all, mut after_one) = (Vec::new(), false);
+    loop {
+        match chars.next()? {
+            ' ' | '\t' | '\n' => {}
+            '#' => drop(chars.by_ref().find(|&c| c == '\n')?),
+            ',' if after_one => after_one = false,
+            ']' => break,
+            quote @ ('"' | '\'') if !after_one => {
+                let text: String = chars.by_ref().take_while(|&c| c != quote).collect();
+                if text.is_empty() || text.contains(['\\', '\n']) {
+                    return None;
+                }
+                all.push(text);
+                after_one = true;
+            }
+            _ => return None,
+        }
+    }
+    let rest = chars.as_str().trim();
+    (rest.is_empty() || rest.starts_with('#')).then_some(all)
+}
+
 /// The lines of every other section, and the lines of each workspace dependency by its key.
 fn workspace_deps(text: &str) -> Option<(Lines<'_>, BTreeMap<&str, Lines<'_>>)> {
     let (mut rest, mut entries, mut headers) = (Vec::new(), BTreeMap::<_, Lines>::new(), BTreeSet::new());
@@ -453,6 +529,39 @@ log = { path = "log" }
             ("log = \"0.4\"\n", "log = \"0.4\"\r\n"),
         ] {
             assert_eq!(edited(from, to), None, "{from:?} -> {to:?}");
+        }
+    }
+
+    #[test]
+    fn reads_is_read_only_in_forms_that_mean_one_thing() {
+        let list = |table: &str| reads(&format!("[package]\nname = \"a\"\n{table}\n[lints]\nworkspace = true\n"));
+        let header = "[package.metadata.one-unit]\n";
+        assert_eq!(list(""), Some(vec![]));
+        assert_eq!(list("[dependencies]\none-unit.workspace = true"), Some(vec![]), "a dependency named one-unit");
+        assert_eq!(list("[workspace.metadata.one-unit]\nignore = [\"x\"]"), Some(vec![]), "the workspace's list");
+        assert_eq!(list(&format!("{header}reads = []")), Some(vec![]));
+        let two = Some(vec!["../x".to_owned(), "y".to_owned()]);
+        for table in ["reads = [\"../x\", 'y']", "reads = [\"../x\", 'y',] # z", "reads=[\n \"../x\",\n # z\n 'y', # w\n]"] {
+            assert_eq!(list(&format!("{header}{table}")), two, "{table}");
+        }
+        for table in [
+            format!("{header}reads = [\"x\"]\nignore = []"),
+            format!("{header}reads = [\"x\"]\nreads = [\"y\"]"),
+            format!("{header}reads = \"x\""),
+            format!("{header}reads = [\"a\\\\b\"]"),
+            format!("{header}reads = [\"\"]"),
+            format!("{header}reads = [1]"),
+            format!("{header}reads = [\"x\""),
+            format!("{header}reads = [\"x\"]\n[package.metadata.one-unit]"),
+            format!("{header}reads = [\"x\"]\ndescription = '''\n[lints]\n'''"),
+            "[package.metadata]\none-unit.reads = [\"x\"]".to_owned(),
+            "[package.metadata]\none-unit = { reads = [\"x\"] }".to_owned(),
+            "[package.metadata.one-unit.reads]".to_owned(),
+            "[package.metadata.\"one-unit\"]\nreads = [\"x\"]".to_owned(),
+            "[package.metadata.one-unit] # ours\nreads = [\"x\"]".to_owned(),
+            "[package]\nmetadata.one-unit.reads = [\"x\"]".to_owned(),
+        ] {
+            assert_eq!(list(&table), None, "{table}");
         }
     }
 

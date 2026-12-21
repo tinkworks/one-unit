@@ -324,6 +324,10 @@ and before the change, each package by path with its directory, and the changed 
 their dependents, or `Reach::Everything` with the reason, which is 125. It knows less than `affected`, so it answers wider,
 never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to a `Cargo.toml`
 (a package's can turn on features of a dependency the others share), or to a file in no crate, is every crate.
+`one_unit::reach::reach_reading(lock, old_lock, packages, manifests, changed)` takes each package's `Cargo.toml` as
+text too, for its `reads`: a change to a file another crate reads reaches that crate, as in `affected`. `reach` alone
+doesn't know the lists, so it can answer narrower. A missing manifest, or a list it can't read or place in the
+repository, is `Reach::Everything`.
 
 `one_unit::platforms::platforms(lock, crates, paths, source, on, against)` answers which crates can behave differently
 on one target than on another (`one_unit::cfg::AARCH64_MACOS` against `X86_64_LINUX`), with a reason each: a cfg in

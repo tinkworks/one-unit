@@ -10,8 +10,14 @@
 //! - Nor a package's own `Cargo.toml`, which can turn on a feature of a dependency that others share: cargo builds that
 //!   dependency once for the workspace, with the features of all its users, so the others change too. A change to one
 //!   reaches every crate. (`affected` compares the features cargo resolves before and after, which needs cargo.)
-//! - A changed path that no package by path holds, or a file that configures cargo, rustup or clippy for more than one
-//!   crate, reaches every crate. A caller that knows a path can't affect a crate (documentation) leaves it out.
+//! - A changed path that no package by path holds, and no package reads, or a file that configures cargo, rustup or
+//!   clippy for more than one crate, reaches every crate. A caller that knows a path can't affect a crate
+//!   (documentation) leaves it out.
+//! - `reads` in `[package.metadata.one-unit]` counts only when the caller passes the manifests, to [`reach_reading`]:
+//!   then a changed path that a package reads, or a directory that holds a part of what it reads, reaches it, as in
+//!   `affected`. [`reach`] alone doesn't know the lists, so it can answer narrower. With no checkout, nothing here
+//!   follows a link, nor sees that a listed path doesn't exist (`affected`'s 125). A list in a form these scanners
+//!   don't read, or a path that is absolute, leaves the repository or has a glob character, is every crate.
 //!
 //! [`Reach::Everything`] is `affected`'s exit 125: "can't tell", which is every crate, never none.
 
@@ -44,10 +50,29 @@ pub enum Reach {
 /// Files that configure cargo, rustup or clippy for the directory they are in and all below it.
 const CONFIG: [&str; 4] = ["rust-toolchain", "rust-toolchain.toml", "clippy.toml", ".clippy.toml"];
 
+/// A package by path and the text of its `Cargo.toml`, for the `reads` it lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manifest<'a> {
+    pub name: &'a str,
+    pub text: &'a str,
+}
+
+/// As [`reach`], and a changed file that a package's `reads` names reaches that package too, as in `one-unit affected`.
+/// Each package by path in `Cargo.lock` needs its manifest here; one that is missing, or whose list can't be read or
+/// placed in the repository, is [`Reach::Everything`].
+pub fn reach_reading(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: &[Manifest<'_>], changed: &[&str]) -> Reach {
+    answer(lock, old_lock, packages, Some(manifests), changed)
+}
+
 /// Which crates the change to `changed` (paths relative to the root, as [`Package::dir`]) reaches. `lock` is the root
 /// `Cargo.lock` after the change, and `old_lock` before it, when the change edits it: then only the packages that it
 /// makes new or different are changed.
+/// It doesn't know the `reads` of any package: [`reach_reading`] does.
 pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], changed: &[&str]) -> Reach {
+    answer(lock, old_lock, packages, None, changed)
+}
+
+fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: Option<&[Manifest<'_>]>, changed: &[&str]) -> Reach {
     let everything = |why: String| Reach::Everything(why);
     let Some(graph) = deps::graph(lock) else { return everything("Cargo.lock can't be read".into()) };
     let by_path: Vec<usize> = (0..graph.len()).filter(|&i| graph[i].package.source.is_none()).collect();
@@ -62,6 +87,23 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
         };
     }
 
+    // Each path a package reads, from the repository's root.
+    let mut reads = Vec::new();
+    for (&i, &dir) in manifests.map_or(&BTreeMap::new(), |_| &dirs) {
+        let name = graph[i].package.name.as_str();
+        let mut found = manifests.into_iter().flatten().filter(|m| m.name == name);
+        let manifest = match (found.next(), found.next()) {
+            (Some(manifest), None) => manifest,
+            (None, _) => return everything(format!("no Cargo.toml for the package `{name}`")),
+            (Some(_), Some(_)) => return everything(format!("two Cargo.toml for the package `{name}`")),
+        };
+        let Some(paths) = deps::reads(manifest.text) else { return everything(format!("the `reads` of `{name}` can't be read")) };
+        for path in paths {
+            let Some(at) = place(dir, &path) else { return everything(format!("`reads` of `{name}` names {path}, which can't be placed")) };
+            reads.push((i, at));
+        }
+    }
+
     let mut touched = BTreeSet::new();
     for &path in changed {
         if path == "Cargo.toml" {
@@ -70,6 +112,10 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
         if path.strip_suffix("Cargo.toml").is_some_and(|dir| dirs.values().any(|d| *d == dir.trim_end_matches('/'))) {
             return everything(format!("{path} changed, and features unify across the workspace"));
         }
+        // As in `affected`: a crate that reads the path, or a part of it (git names a submodule whole), and only reading
+        // all of it covers it.
+        let read = reads.iter().any(|(_, at)| within(path, at));
+        touched.extend(reads.iter().filter(|(_, at)| within(path, at) || within(at, path)).map(|&(i, _)| i));
         if path == "Cargo.lock" {
             let narrowed = old_lock.and_then(|old| deps::changed_packages(old, lock));
             let Some(packages) = narrowed else { return everything("Cargo.lock changed in a way that can't be narrowed".into()) };
@@ -90,7 +136,7 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
         let below: Vec<usize> = dirs.iter().filter(|(_, d)| within(d, path) && **d != path).map(|(&i, _)| i).collect();
         match owner {
             Some(o) => touched.insert(o),
-            None if below.is_empty() => return everything(format!("{path} is in no crate")),
+            None if below.is_empty() && !read => return everything(format!("{path} is in no crate")),
             None => false,
         };
         touched.extend(below);
@@ -104,6 +150,24 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
     let changed = names(&touched);
     let dependents: Vec<String> = names(&users).into_iter().filter(|name| !changed.contains(name)).collect();
     Reach::Crates { changed, dependents }
+}
+
+/// Where `path`, as a package in `dir` writes it in `reads`, is from the repository's root. `None` for what `affected` doesn't
+/// read as a path in the repository (an absolute path, one that leaves it, a glob, which it takes for a name that has
+/// to exist): only a checkout can tell.
+fn place(dir: &str, path: &str) -> Option<String> {
+    if path.starts_with('/') || path.contains(['*', '?', '[', '{', '\\']) {
+        return None;
+    }
+    let mut at: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(at.pop()?),
+            part => at.push(part),
+        }
+    }
+    Some(at.join("/"))
 }
 
 /// Whether `path` is `dir` or below it.
@@ -232,6 +296,105 @@ dependencies = [
         assert_eq!(reach(LOCK, None, &PACKAGES, &["apps/app/src/main.rs", "tools/tool/x"]), crates(&["app", "tool"], &[]));
         assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/core/a", "crates/web/b"]), crates(&["core", "web"], &["app", "db"]));
         assert_eq!(reach(LOCK, None, &PACKAGES, &[]), crates(&[], &[]));
+    }
+
+    /// A manifest for each package of [`PACKAGES`], and `reads` for those named.
+    fn manifests(reads: &[(&'static str, &'static str)]) -> Vec<(&'static str, String)> {
+        PACKAGES
+            .iter()
+            .map(|p| {
+                let list = reads
+                    .iter()
+                    .find(|(name, _)| *name == p.name)
+                    .map(|(_, list)| format!("\n[package.metadata.one-unit]\nreads = {list}\n"));
+                (p.name, format!("[package]\nname = \"{}\"\n{}", p.name, list.unwrap_or_default()))
+            })
+            .collect()
+    }
+
+    fn reading(reads: &[(&'static str, &'static str)], changed: &[&str]) -> Reach {
+        let texts = manifests(reads);
+        let manifests: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        reach_reading(LOCK, None, &PACKAGES, &manifests, changed)
+    }
+
+    #[test]
+    fn a_file_another_crate_reads_reaches_it() {
+        // `tool` uses nothing, and its tests read the cases of `core`.
+        let reads = [("tool", r#"["../../crates/core/tests/cases"]"#)];
+        let change = ["crates/core/tests/cases/one.json"];
+        assert_eq!(reach(LOCK, None, &PACKAGES, &change), crates(&["core"], &["app", "db", "web"]), "reach alone doesn't know the list");
+        assert_eq!(reading(&reads, &change), crates(&["core", "tool"], &["app", "db", "web"]));
+    }
+
+    #[test]
+    fn a_read_names_a_file_or_all_below_a_directory() {
+        let change = ["crates/core/tests/cases/one.json"];
+        // `..`, `.` and an empty part, a directory with `/` at its end, the file itself, a directory above it.
+        for list in [
+            r#"["./../.././crates/core/tests/cases/"]"#,
+            r#"["../..//crates/core/tests/cases/one.json"]"#,
+            r#"["../../crates"]"#,
+            r#"["../../crates/x/../core/tests"]"#,
+            r#"["../..", "../../x"]"#,
+            "[\n # the cases\n '../../crates/core', # literal\n]",
+        ] {
+            assert_eq!(reading(&[("tool", list)], &change), crates(&["core", "tool"], &["app", "db", "web"]), "{list}");
+        }
+        for list in [r#"["../../crates/core/tests/case"]"#, r#"["../../crates/core/tests/cases/one.json.bak"]"#, "[]"] {
+            assert_eq!(reading(&[("tool", list)], &change), crates(&["core"], &["app", "db", "web"]), "{list}");
+        }
+    }
+
+    #[test]
+    fn a_read_in_no_crate_covers_it_and_a_part_of_a_directory_does_not() {
+        let reads = [("tool", r#"["../../contract"]"#)];
+        assert_eq!(reading(&reads, &["contract/cases/x.json"]), crates(&["tool"], &[]));
+        assert!(everything(&reading(&reads, &["docs/x.md"])), "nobody reads it");
+        // A submodule that git names whole, of which `tool` reads a part.
+        let reads = [("tool", r#"["../../vendor/cases"]"#)];
+        assert!(everything(&reading(&reads, &["vendor"])));
+        assert_eq!(reading(&reads, &["vendor/cases/x.json"]), crates(&["tool"], &[]));
+        // Reading a crate's file doesn't excuse a file that configures more than one.
+        assert!(everything(&reading(&[("tool", r#"["../../crates"]"#)], &["crates/clippy.toml"])));
+    }
+
+    #[test]
+    fn a_narrowed_lockfile_reaches_who_reads_it() {
+        let new = LOCK.replace("version = \"1.0.0\"", "version = \"1.0.1\"").replace("checksum = \"aa\"", "checksum = \"bb\"");
+        let texts = manifests(&[("tool", r#"["../../Cargo.lock"]"#)]);
+        let manifests: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        let answer = reach_reading(&new, Some(LOCK), &PACKAGES, &manifests, &["Cargo.lock"]);
+        assert_eq!(answer, crates(&["tool"], &["app", "core", "db", "web"]));
+    }
+
+    #[test]
+    fn a_list_that_cant_be_read_or_placed_is_every_crate() {
+        let change = ["crates/core/src/lib.rs"];
+        for list in [
+            r#"["/crates/core"]"#,
+            r#"["../../../elsewhere"]"#,
+            r#"["../../crates/*/tests"]"#,
+            r#"["../../crates/core/tests/case?"]"#,
+            r#"["../../crates/[a-z]"]"#,
+            r#"["../../crates\\core"]"#,
+            r#"[""]"#,
+            r#""../../crates""#,
+            r#"["a" "b"]"#,
+            r#"["a",, "b"]"#,
+            r#"["a"] x"#,
+            r#"["a"#,
+        ] {
+            assert!(everything(&reading(&[("tool", list)], &change)), "{list}");
+        }
+        let texts = manifests(&[]);
+        let all: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        assert!(everything(&reach_reading(LOCK, None, &PACKAGES, &all[1..], &change)), "app has no manifest");
+        let twice = [all.as_slice(), &all[..1]].concat();
+        assert!(everything(&reach_reading(LOCK, None, &PACKAGES, &twice, &change)));
+        let odd = [Manifest { name: "app", text: "[package.metadata]\none-unit.reads = [\"x\"]\n" }];
+        assert!(everything(&reach_reading(LOCK, None, &PACKAGES, &[&odd[..], &all[1..]].concat(), &change)));
+        assert_eq!(reach_reading(LOCK, None, &PACKAGES, &all, &change), reach(LOCK, None, &PACKAGES, &change), "no lists");
     }
 
     #[test]
