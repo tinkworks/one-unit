@@ -1164,6 +1164,12 @@ fn affected_wont_pass_a_deleted_file_that_another_crates_build_script_reads() {
     fs::rename(ws.dir.join("lone/build.rs"), ws.dir.join("lone/gen.rs")).unwrap();
     ws.commit("gen");
     breaks(&ws, "base/data.txt", 1);
+
+    // With comments after the header and the value.
+    let commented = manifest("build = 'gen.rs' # the script\n").replacen("[package]", "[ package ] # the crate", 1);
+    ws.write("lone/Cargo.toml", &commented);
+    ws.commit("comments");
+    breaks(&ws, "base/data.txt", 1);
 }
 
 /// A Rust file named with bytes that aren't UTF-8, tracked and ignored, in a repository where another file is gone: git

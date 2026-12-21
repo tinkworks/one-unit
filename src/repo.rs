@@ -684,9 +684,17 @@ fn build_script(dir: &Path) -> Option<PathBuf> {
     let mut named = None;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
-            package = line.trim_start_matches('[').trim_end_matches(']').trim() == "package";
+            // A header's name has no `#`, so what follows one is a comment.
+            let header = line.split('#').next().unwrap_or(line).trim_end();
+            package = header.trim_start_matches('[').trim_end_matches(']').trim() == "package";
         } else if let Some((_, value)) = line.split_once('=').filter(|(key, _)| package && key.trim() == "build") {
-            named = Some(value.trim().trim_matches(['"', '\'']).to_owned());
+            // The string, or a bare `false` or `true`, before any comment.
+            let value = value.trim();
+            let value = match value.chars().next() {
+                Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or(""),
+                _ => value.split('#').next().unwrap_or("").trim(),
+            };
+            named = Some(value.to_owned());
         }
     }
     let script = dir.join(named.as_deref().filter(|n| *n != "false" && *n != "true").unwrap_or("build.rs"));

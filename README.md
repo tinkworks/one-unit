@@ -252,8 +252,11 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   include exported under another name (`pub use std::include_str as text;`) may name any file. On a disk that ignores
   case, names are compared in lower case, and a deleted file whose name is UTF-8 but not ASCII may be named by
   anything. A crate whose file may name it is linted too, and one that still may after that is named as gone, since
-  the build that turns that `cfg` on is broken. A build script that builds a path from parts it doesn't write as
-  strings, such as one it reads from the environment or a directory it lists, isn't seen.
+  the build that turns that `cfg` on is broken. A build script is seen only when one string holds the file's name:
+  one that builds the name from pieces (`join("data").with_extension("txt")`), reads it from the environment or
+  lists a directory isn't seen. An include is handed to a macro when its name, or a path ending in it
+  (`std::include_str`), is among a macro call's tokens; a variable of that name there counts too, and then a `$name`
+  anywhere in the file may lead to any file.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.

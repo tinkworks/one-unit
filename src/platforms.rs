@@ -590,6 +590,17 @@ impl Source {
     }
 }
 
+/// Whether the Rust file `text` can name a file that is gone, `file` (its name, such as `x.rs`), whose module is
+/// `module` (`x`, or the directory's name for a `mod.rs`): a `mod module;` under any cfg or in any inline module, a
+/// `mod` whose name a macro gives (`mod $name;`), or a string that ends in `file` (`#[path]`, `include!`). Wider, never
+/// narrower, than rustc: it doesn't place the file in the module tree.
+#[deprecated(since = "0.3.8", note = "use `Names::of`, then `Names::mod_of` and `Names::path`, which see more ways to name a file")]
+pub fn may_name(text: &str, module: &str, file: &str) -> bool {
+    let names = Names::of(text);
+    names.mod_of(module)
+        || names.strings.iter().any(|(s, _)| s == file || s.ends_with(&format!("/{file}")) || s.ends_with(&format!("\\{file}")))
+}
+
 /// What in a string makes it code that can name a file.
 const WRITTEN: [&str; 5] = ["mod ", "#[path", "include!", "include_str!", "include_bytes!"];
 
@@ -747,6 +758,7 @@ impl Names {
     /// under another name can be called from any file with any path, and one taken as a token, by a macro, with any
     /// string here: both are noted.
     fn includes(&mut self, code: &[u8]) -> Vec<String> {
+        let calls = macro_calls(code);
         let mut includes: Vec<String> = ["include", "include_str", "include_bytes"].map(str::to_owned).into();
         let mut aliases = Vec::new();
         for name in ["include", "include_str", "include_bytes"] {
@@ -769,7 +781,7 @@ impl Names {
                             includes.push(alias.to_owned());
                         }
                     }
-                    None if token(code, found, name.len()) => self.reads = true,
+                    None if token(code, &calls, found, name.len()) => self.reads = true,
                     None => {}
                 }
             }
@@ -783,7 +795,7 @@ impl Names {
                 }
                 if use_of(code, found).is_some() {
                     self.built.push(None);
-                } else if token(code, found, alias.len()) {
+                } else if token(code, &calls, found, alias.len()) {
                     self.reads = true;
                 }
             }
@@ -1106,12 +1118,33 @@ fn use_of(code: &[u8], at: usize) -> Option<bool> {
     Some(code[..end].ends_with(b"pub") && (end == 3 || !is_ident(code[end - 4])))
 }
 
-/// Whether the identifier at `at`, `len` long, stands alone as a macro's argument: `(`, `,` or `[` before it, and `,`,
-/// `)` or `]` after it.
-fn token(code: &[u8], at: usize, len: usize) -> bool {
+/// The tokens of each macro call in `code`, between its brackets: `name!(...)`, `name![...]` or `name! {...}`.
+fn macro_calls(code: &[u8]) -> Vec<(usize, usize)> {
+    let mut calls = Vec::new();
+    for (bang, _) in code.iter().enumerate().filter(|&(_, &b)| b == b'!') {
+        let name = code[..bang].iter().rposition(|b| !b.is_ascii_whitespace());
+        if code.get(bang + 1) == Some(&b'=') || !name.is_some_and(|n| is_ident(code[n])) {
+            continue;
+        }
+        let at = skip_space(code, bang + 1);
+        let shut = match code.get(at) {
+            Some(b'(') => b')',
+            Some(b'[') => b']',
+            Some(b'{') => b'}',
+            _ => continue,
+        };
+        calls.push((at, close(code, at, code[at], shut)));
+    }
+    calls
+}
+
+/// Whether the identifier at `at`, `len` long, can be a macro that a macro is handed: among the tokens of a macro call
+/// (`calls`), whatever comes before it (`(`, `,`, `;`, `=>`, `:` or a path, `std::include_str`), and neither a field
+/// or method (`.` before it) nor a path's first part (`::` after it).
+fn token(code: &[u8], calls: &[(usize, usize)], at: usize, len: usize) -> bool {
     let before = code[..at].iter().rposition(|b| !b.is_ascii_whitespace()).map(|p| code[p]);
-    let after = code.get(skip_space(code, at + len));
-    before.is_some_and(|b| b"(,[{".contains(&b)) && after.is_some_and(|b| b",)]}".contains(b))
+    let after = skip_space(code, at + len);
+    calls.iter().any(|&(open, shut)| open < at && at < shut) && before != Some(b'.') && !code[after.min(code.len())..].starts_with(b"::")
 }
 
 /// Where the string of each `path = "..."` in an attribute starts: its opening quote in `code`.
@@ -1655,13 +1688,31 @@ version = "0.1.0"
         assert!(leads("call!(include_str, \"../data.txt\");\n", "/w/a/data.txt"));
         assert!(leads("call!(include_bytes, concat!(\"da\", \"ta.txt\"));\n", "/w/a/data.txt"));
         assert!(!leads("call!(include_str, \"../data.txt\");\n", "/w/a/notes.txt"));
+        // Handed as a path, after any delimiter, or in a macro's arm.
+        let path = "macro_rules! call {\n    ($($m:ident)::+ ; $p:expr) => { $($m)::+!($p) };\n}\ncall!(std::include_str; \"../../a/data.txt\");\n";
+        assert!(leads(path, "/w/a/data.txt"));
+        assert!(leads("call!(::core::include_bytes; \"../data.txt\");\n", "/w/a/data.txt"));
+        assert!(leads("call! { x => include_str }\nconst S: &str = \"../data.txt\";\n", "/w/a/data.txt"));
+        assert!(leads("call!(m: include; \"../data.txt\");\n", "/w/a/data.txt"));
+        assert!(leads("use std::include_str as inc;\ncall!(inc; \"../data.txt\");\n", "/w/a/data.txt"));
         // Not a method, a field or a variable of that name.
         let other = "fn f(include: bool) {\n    b.include(\"x\");\n    S { include: true };\n    let n = concat!(\"a\", $x);\n}\n";
         assert!(!leads(other, "/w/a/x"));
+        let outside = "fn f(include: bool) {\n    g(include);\n    v![b.include, include::X];\n}\nconst S: &str = \"x\";\n";
+        assert!(!leads(outside, "/w/a/x"), "an argument of a function, a field, a module");
         let after = "fn f() {}\nuse std::include_str as inc;\nconst A: &str = inc!(\"a.txt\");\nconst B: &str = \"b.txt\";\n";
         assert!(!leads(after, "/w/b.txt"), "a private `use` after an item");
         assert!(leads("fn f() {}\npub(crate) use std::include_str as inc;\n", "/w/b.txt"));
         assert!(!leads("fn republic() {}\nuse std::include_str as inc;\nconst B: &str = \"b.txt\";\n", "/w/b.txt"));
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "the wrapper kept for callers of 0.3.7")]
+    fn may_name_still_answers_as_it_did() {
+        assert!(may_name("#[cfg(feature = \"x\")]\nmod x;\n", "x", "x.rs"));
+        assert!(may_name("include!(r\"..\\x.rs\");\n", "y", "x.rs"));
+        assert!(may_name("mod x;\n", "x", "mod.rs"));
+        assert!(!may_name("mod y;\ninclude!(\"yx.rs\");\n// mod x;\n", "x", "x.rs"));
     }
 
     #[test]
