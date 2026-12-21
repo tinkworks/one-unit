@@ -660,10 +660,11 @@ impl Names {
                 continue;
             }
             let rest = ident(&code, found);
-            if !matches!(rest, "include" | "include_str" | "include_bytes") || code.get(found + rest.len()) != Some(&b'!') {
+            let bang = skip_space(&code, found + rest.len());
+            if !matches!(rest, "include" | "include_str" | "include_bytes") || code.get(bang) != Some(&b'!') {
                 continue;
             }
-            let at = skip_space(&code, found + rest.len() + 1);
+            let at = skip_space(&code, bang + 1);
             let Some(&open) = code.get(at) else { continue };
             let shut = match open {
                 b'(' => b')',
@@ -1430,6 +1431,11 @@ version = "0.1.0"
         assert!(!leads("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"))\n", "/w/a/src/data.txt"));
         assert!(leads("include_str!(concat!(\"data\", env!(\"EXT\")))\n", "/w/a/src/x.json"), "an end it can't read");
         assert!(leads("macro_rules! m {\n    ($p:literal) => {\n        include_str!($p)\n    };\n}\n", "/w/a/x.json"));
+        assert!(leads(
+            "macro_rules! m {\n    ($p:literal) => {\n        include_str!(\n            $p\n        )\n    };\n}\n",
+            "/w/a/x.json"
+        ));
+        assert!(leads("const A: &str = include_str !\n(\"data.txt\");\n", "/w/a/src/data.txt"), "blanks before the `!`");
     }
 
     #[test]

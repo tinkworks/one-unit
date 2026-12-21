@@ -989,6 +989,49 @@ fn affected_wont_pass_a_deleted_file_that_generated_or_ignored_code_may_name() {
 }
 
 #[test]
+fn affected_wont_pass_a_deleted_file_that_a_macro_includes_on_another_line() {
+    let ws = Ws::new("deleted-macro-include");
+    ws.write("base/data.txt", "data\n");
+    // rustfmt leaves a `macro_rules!` body as it is: the include and its `$p` on lines of their own.
+    ws.write(
+        "lone/src/text.rs",
+        "macro_rules! text {\n    ($p:literal) => {\n        include_str!(\n            $p\n        )\n    };\n}\n",
+    );
+    ws.write("lone/src/lib.rs", "#[macro_use]\nmod text;\n\npub const T: &str = text!(\"../../base/data.txt\");\n");
+    ws.commit("macro");
+
+    // `cargo check -p lone` is broken: a fail or no answer, never a pass.
+    fs::remove_file(ws.dir.join("base/data.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert!(matches!(code, Some(1 | 125)), "{code:?}: {err}");
+    assert!(last(&err).contains("lone"), "{err}");
+}
+
+/// A Rust file named with bytes that aren't UTF-8, tracked and ignored, in a repository where another file is gone: git
+/// prints its path, and that is no "can't tell". Only a file system that takes such a name (not macOS) can hold it.
+#[cfg(unix)]
+#[test]
+fn affected_reads_a_path_that_isnt_utf8_when_a_file_is_gone() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let ws = Ws::new("odd-gone");
+    ws.write("base/src/old.rs", "");
+    ws.write("lone/.gitignore", "src/ignored*\n");
+    let odd = |name: &[u8]| ws.dir.join("lone/src").join(OsStr::from_bytes(name));
+    let text = "// include_str!(\"x\") old.rs\n";
+    if fs::write(odd(b"odd\xff.rs"), text).is_err() {
+        return;
+    }
+    fs::write(odd(b"ignored\xff.rs"), text).unwrap();
+    ws.commit("odd");
+
+    fs::remove_file(ws.dir.join("base/src/old.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("isn't UTF-8"), "{err}");
+}
+
+#[test]
 fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependency() {
     let ws = Ws::new("workspace-deps");
     let root = |deps: &str, rest: &str| {

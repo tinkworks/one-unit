@@ -538,7 +538,9 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
         ignored.extend(listed.into_iter().map(|f| dir.join(f)));
     }
 
-    let mut patterns: BTreeSet<String> = ["concat!".to_owned(), "include(_str|_bytes)?!.*\\$".to_owned()].into();
+    // Any include, whatever follows it on its line or the next: `Names::of` reads its tokens, so a path or a macro's `$name`
+    // on another line of the call still counts.
+    let mut patterns: BTreeSet<String> = ["(^|[^[:alnum:]_])include(_str|_bytes)?([^[:alnum:]_]|$)".to_owned()].into();
     patterns.extend(gone.iter().filter_map(|g| g.file_name()?.to_str()).map(escape));
     let mut anywhere = grep(top, &[], &patterns)?;
     anywhere.extend(ignored.iter().cloned());
