@@ -23,6 +23,30 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     String::from_utf8(out).context("can't tell, git printed a path that isn't UTF-8")
 }
 
+/// Paths from `git -z`, as bytes: a name needn't be UTF-8.
+fn paths(bytes: &[u8]) -> anyhow::Result<Vec<PathBuf>> {
+    bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(path).collect()
+}
+
+#[cfg(unix)]
+#[expect(clippy::unnecessary_wraps, reason = "the other platforms' `path` can fail")]
+fn path(bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+/// Where a path can't be a byte string, one that isn't UTF-8 can't be judged.
+#[cfg(not(unix))]
+fn path(bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let text = std::str::from_utf8(bytes)
+        .with_context(|| format!("can't tell, git printed a path that isn't UTF-8: {}", String::from_utf8_lossy(bytes)))?;
+    Ok(PathBuf::from(text))
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    output(Command::new("git").arg("-C").arg(dir), args)
+}
+
 fn output(git: &mut Command, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let out = git.args(args).stdin(Stdio::null()).output().context("start git")?;
     anyhow::ensure!(out.status.success(), "`git {}` said: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
@@ -297,12 +321,12 @@ pub(crate) fn merge_base(top: &Path, base: &str) -> anyhow::Result<String> {
 /// Every path that differs from `merge_base`, in the working tree or not tracked yet, joined to `top` and
 /// sorted. A deleted file has no real path to canonicalize.
 pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let tracked = git(
+    let tracked = git_bytes(
         top,
         &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "--no-relative", "--no-ext-diff", merge_base, "--"],
     )?;
-    let untracked = git(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let mut files: Vec<PathBuf> = tracked.split('\0').chain(untracked.split('\0')).filter(|p| !p.is_empty()).map(|p| top.join(p)).collect();
+    let untracked = git_bytes(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().chain(paths(&untracked)?).map(|p| top.join(p)).collect();
     files.sort();
     files.dedup();
     Ok(files)
@@ -310,7 +334,10 @@ pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<
 
 /// The text of a file at the merge base.
 fn before(top: &Path, merge_base: &str, path: &Path) -> Option<String> {
-    git(top, &["show", &format!("{merge_base}:{}", path.strip_prefix(top).ok()?.display())]).ok()
+    let mut object = std::ffi::OsString::from(format!("{merge_base}:"));
+    object.push(path.strip_prefix(top).ok()?);
+    let out = Command::new("git").arg("-C").arg(top).arg("show").arg(object).stdin(Stdio::null()).output().ok()?;
+    if out.status.success() { String::from_utf8(out.stdout).ok() } else { None }
 }
 
 /// What the changes to `Cargo.lock` and the root `Cargo.toml` come down to. One that can't be read, or has no old
@@ -499,16 +526,16 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     // Ignored files. A directory that is ignored whole, such as `target/`, git names without its files: only one in a crate
     // that lost a file is looked into, and not where cargo builds or npm installs.
     let dirs: BTreeSet<PathBuf> = gone.iter().filter_map(|g| crate_of(g)).collect();
-    let listed = git(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?;
-    let listed = listed.split('\0').filter(|f| !f.is_empty()).map(|f| top.join(f));
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
+    let listed = listed.into_iter().map(|f| top.join(f));
     let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
     while let Some(dir) = whole.pop() {
-        let skip = dir.file_name().and_then(|n| n.to_str()).is_none_or(|n| n == "target" || n == "node_modules" || n.starts_with('.'));
+        let skip = dir.file_name().is_none_or(|n| n == "target" || n == "node_modules" || n.as_encoded_bytes().starts_with(b"."));
         if skip || !dirs.iter().any(|d| dir.starts_with(d)) || !dir.is_dir() {
             continue;
         }
-        let listed = git(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?;
-        ignored.extend(listed.split('\0').filter(|f| !f.is_empty()).map(|f| dir.join(f)));
+        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?)?;
+        ignored.extend(listed.into_iter().map(|f| dir.join(f)));
     }
 
     let mut patterns: BTreeSet<String> = ["concat!".to_owned(), "include(_str|_bytes)?!.*\\$".to_owned()].into();
@@ -554,11 +581,8 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     }
 
     for g in gone {
-        // Git can't be asked for a name that isn't UTF-8.
-        let Some(path) = g.to_str().map(|p| p.replace('\\', "/")) else {
-            found.named.insert(g.to_owned());
-            continue;
-        };
+        // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
+        let path = g.to_string_lossy().replace('\\', "/");
         let by_path = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.path(&path)));
         let mut by: Vec<&PathBuf> = anywhere.iter().filter(by_path).collect();
         let dir = crate_of(g);
@@ -614,8 +638,7 @@ fn grep(dir: &Path, flags: &[&str], patterns: &BTreeSet<String>) -> anyhow::Resu
         args.join(" "),
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let out = String::from_utf8(out.stdout).context("can't tell, git printed a path that isn't UTF-8")?;
-    Ok(out.split('\0').filter(|f| !f.is_empty()).map(|f| dir.join(f)).collect())
+    Ok(paths(&out.stdout)?.into_iter().map(|f| dir.join(f)).collect())
 }
 
 /// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched

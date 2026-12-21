@@ -526,6 +526,64 @@ fn affected_wont_pass_a_changed_file_no_step_covers() {
     assert!(last(&err).contains("rust/Cargo.toml"), "{err}");
 }
 
+/// Commits a file named with bytes that aren't UTF-8 without writing it: the index takes any bytes, so this runs where the
+/// file system doesn't (macOS). The checkout lacks the file, and git lists it as deleted.
+#[cfg(unix)]
+fn commit_odd_name(ws: &Ws, dir: &str) {
+    use std::ffi::OsStr;
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let git = |args: &[&OsStr], input: &[u8]| {
+        let mut child = Command::new("git")
+            .args(args)
+            .current_dir(&ws.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run git");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let blob = git(&["hash-object", "-w", "--stdin"].map(OsStr::new), b"x\n");
+    let mut cacheinfo = format!("100644,{blob},{dir}/odd").into_bytes();
+    cacheinfo.extend_from_slice(b"\xff.txt");
+    git(&[OsStr::new("update-index"), OsStr::new("--add"), OsStr::new("--cacheinfo"), OsStr::from_bytes(&cacheinfo)], b"");
+    git(&["commit", "--quiet", "--message", "odd"].map(OsStr::new), b"");
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_reads_a_path_that_isnt_utf8() {
+    // In no crate: ignored like any other such path, or a named 125, never a bare one.
+    let ws = Ws::new("odd-outside");
+    commit_odd_name(&ws, "docs");
+    let (code, err) = ws.affected(&["main", "--ignore", "docs"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(!err.contains("isn't UTF-8"), "{err}");
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["main", "--ignore", "docs"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("docs/odd"), "{err}");
+
+    // In a crate: a change to it, never dropped.
+    let ws = Ws::new("odd-inside");
+    commit_odd_name(&ws, "lone");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+}
+
 /// The table with this list, for the root manifest (`workspace`) or a crate's (`package`).
 fn lists(of: &str, list: &str) -> String {
     format!("\n[{of}.metadata.one-unit]\n{list}\n")
