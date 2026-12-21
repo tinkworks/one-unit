@@ -3,6 +3,7 @@
 mod affected;
 mod check;
 mod depinfo;
+mod flags;
 mod leak;
 mod list;
 mod prepush;
@@ -41,7 +42,7 @@ use unit::{Extra, Tally, Tests, Unit, Verdict};
     name = "one-unit",
     version,
     about,
-    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test or crate, it \
+    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test, crate or feature, it \
                   didn't build, `affected` has nothing to vouch for, or `--range` has no answer). \
                   `git bisect run` skips a commit on 125."
 )]
@@ -486,14 +487,39 @@ fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Res
 }
 
 /// Runs a check that fails by exit code. Only a failure costs the second question: is there such a
-/// crate at all?
+/// crate at all? A feature that cargo will refuse is told before it runs.
 fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
+    if let Some(feature) = unknown_feature(&cmd) {
+        say(&format!("no package that cargo would give the feature `{feature}` has it"));
+        return Ok(Verdict::Unknown(NO_FEATURE));
+    }
     if cmd.status().context("start cargo")?.success() {
         return Ok(Verdict::Passed);
     }
     Ok(if package_id(package)?.is_some() { Verdict::Failed } else { Verdict::Unknown(NO_CRATE) })
 }
 
+/// A feature that `cmd` asks for and that no package it selects has, such as at a commit from before the feature was added,
+/// from the manifests and not from what cargo prints (`flags`). None when each one is there, or that can't be told.
+fn unknown_feature(cmd: &Command) -> Option<String> {
+    let asked = flags::Asked::read(cmd.get_args())?;
+    if asked.features.is_empty() {
+        return None;
+    }
+    let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok()?;
+    let manifest = asked.manifest_path.as_deref().map(|path| cwd.join(path));
+    let current = manifest.as_deref().and_then(|m| m.parent()).unwrap_or(&cwd).to_owned();
+    let metadata = |deps: bool| {
+        let mut meta = cargo();
+        meta.args(["metadata", "--format-version", "1"]).args((!deps).then_some("--no-deps"));
+        meta.args(asked.manifest_path.iter().flat_map(|path| ["--manifest-path", path.as_str()]));
+        let out = meta.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
+    };
+    flags::missing(&asked, &metadata(false)?, &current, || metadata(true))
+}
+
+const NO_FEATURE: &str = "no such feature";
 const NO_CRATE: &str = "no such crate, or the workspace doesn't load";
 
 /// What cargo calls the package that `-p` names, if there is one.

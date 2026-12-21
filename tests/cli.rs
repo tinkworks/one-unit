@@ -70,6 +70,54 @@ fn checks_fail_on_the_crate_and_not_on_its_absence() {
     assert_eq!(one_unit(&["clippy", "no-such-crate"]).0, Some(125));
 }
 
+/// A feature that doesn't exist is no answer, not a failure: under `git bisect run` a commit from before the feature is to be
+/// skipped (125), and a failing commit (1) would be named as the bad one. It is told from the manifests before cargo runs, so a
+/// crate whose own `compile_error!` says the same words still fails, and cargo's colors change nothing.
+#[test]
+fn an_unknown_feature_is_no_answer_for_every_command() {
+    let ws = Ws::new("unknown-feature");
+    ws.write("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nbf = []\n");
+    let app = "[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\ntrap = []\n\n[dependencies]\n\
+               base = { path = \"../base\" }\nlone = { path = \"../lone\", optional = true }\n";
+    ws.write("app/Cargo.toml", app);
+    let trap = "#[cfg(feature = \"trap\")]\ncompile_error!(\"the package 'app' does not contain this feature: std\");\n";
+    let uses = "pub fn run() -> u32 {\n    base::answer()\n}\n\n#[cfg(feature = \"lone\")]\nuse lone as _;\n";
+    ws.write("app/src/lib.rs", &format!("{trap}\n{uses}\n#[test]\nfn runs() {{}}\n"));
+    ws.lock();
+    for name in ["feature", "clippy", "doc", "test"] {
+        for (feature, more, env, want) in [
+            ("nosuch", &[][..], None, 125),
+            ("nosuch", &[], Some("always"), 125),
+            ("nosuch,nosuch2", &[], None, 125),
+            ("nosuch", &["-p", "base"], None, 125),
+            ("nosuch", &["--workspace"], None, 125),
+            ("base/nosuch", &[], None, 125),
+            ("dep:lone", &[], None, 125),
+            ("default", &[], None, 125),
+            ("lone", &[], None, 0),
+            ("base/bf", &[], None, 0),
+            // A test that doesn't build has no answer.
+            ("trap", &[], None, if name == "test" { 125 } else { 1 }),
+            ("trap", &[], Some("always"), if name == "test" { 125 } else { 1 }),
+        ] {
+            let mut args = match name {
+                "feature" => vec![name, "app", feature, "--"],
+                "test" => vec![name, "app", "runs", "--", "--features", feature],
+                _ => vec![name, "app", "--", "--features", feature],
+            };
+            args.extend(more);
+            let color = env.map(|c| ("CARGO_TERM_COLOR", c));
+            let (got, err) = ws.one_unit(".", &args, color.as_slice());
+            assert_eq!(got, Some(want), "{args:?} {env:?}: {err}");
+            if want == 125 && name != "test" {
+                assert!(last(&err).contains("no such feature"), "{args:?}: {err}");
+            }
+        }
+    }
+    // A feature that is there and breaks the build is still a failure.
+    assert_eq!(one_unit(&["feature", "fixture", "broken"]).0, Some(1));
+}
+
 #[test]
 fn bad_usage_is_not_a_verdict() {
     assert_eq!(one_unit(&["test", "rb::what/ever", "x"]).0, Some(2));
