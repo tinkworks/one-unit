@@ -244,8 +244,8 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   examples and benches). `--ignore` applies, for a file that only a test reads, such as `tests/ui/*.rs`. A deleted
   file has nothing left to compile, and is not one of these, when nothing may still name it (tracked, untracked
   or ignored): in any crate, a string that leads to it (`#[path]`, or for a file that isn't Rust only the path of an
-  `include!`, `include_str!` or `include_bytes!`, also under a name a `use` gives it, any string in a file that hands
-  an include to a macro or in a build script, and one an include builds with `concat!` or a macro's `$name` when its
+  `include!`, `include_str!` or `include_bytes!`, also under a name a `use` gives it, any string in a file with
+  an include among a macro's tokens or in a build script, and one an include builds with `concat!` or a macro's `$name` when its
   end can be the file's name), a `#[path]` to a directory above a Rust file, a `path` or `build` in a `Cargo.toml`, or
   a symlink to it or to a directory above it; in its own crate, a `mod` of its name under any `cfg` or from a macro
   (`mod $name;`), or a build script that writes code naming files (`mod `, `#[path`, `include!` in a string). An
@@ -254,9 +254,16 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   anything. A crate whose file may name it is linted too, and one that still may after that is named as gone, since
   the build that turns that `cfg` on is broken. A build script is seen only when one string holds the file's name:
   one that builds the name from pieces (`join("data").with_extension("txt")`), reads it from the environment or
-  lists a directory isn't seen. An include is handed to a macro when its name, or a path ending in it
-  (`std::include_str`), is among a macro call's tokens; a variable of that name there counts too, and then a `$name`
-  anywhere in the file may lead to any file.
+  lists a directory isn't seen. An include is among a macro's tokens when its name is anywhere in a macro call's
+  brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
+  name there counts too, and so does a whole `include_str!("x")` in a call's brackets. If such a file also has a `$` in
+  its code, as each `macro_rules!` with an argument has, it may name any file. A whole include that the body of a
+  `macro_rules!` writes itself is read as one outside a macro: a `$` in its path may be anything, one elsewhere in the
+  file doesn't matter. A name that a private `use` gives an include
+  (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same. Not seen: a file
+  of that crate in another crate's directory (`#[path]`) that uses the name, a macro in another file that puts its
+  own path into the include it is handed, and outside a macro an include whose path another macro gives
+  (`include_str!(path!())`).
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.

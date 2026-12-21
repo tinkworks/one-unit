@@ -1053,6 +1053,146 @@ fn affected_wont_pass_a_deleted_file_that_an_include_under_another_name_reads() 
     assert_eq!(code, Some(0), "{err}");
 }
 
+/// What `lone`'s sources can be so that it builds, and doesn't without `base/data.txt`: `affected` lints it and fails on each.
+fn breaks_each(ws: &Ws, cases: &[(&str, &[(&str, &str)])]) {
+    ws.write("base/data.txt", "data\n");
+    let mut wrong = Vec::new();
+    for (what, files) in cases {
+        for (path, text) in *files {
+            ws.write(path, text);
+        }
+        ws.commit(what);
+        assert!(ws.check_all(), "{what} doesn't build");
+        fs::remove_file(ws.dir.join("base/data.txt")).unwrap();
+        let (code, err) = ws.affected(&["main"]);
+        if code != Some(1) || !last(&err).contains("lone") {
+            wrong.push(format!("{what}: {code:?} {}", last(&err)));
+        }
+        ws.reset();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_when_an_include_is_anywhere_among_a_macros_tokens() {
+    let ws = Ws::new("deleted-token");
+    let call = |takes: &str, calls: &str, tokens: &str| {
+        format!("macro_rules! call {{\n    ({takes}) => {{\n        {calls}\n    }};\n}}\n\npub const T: &str = call!({tokens});\n")
+    };
+    let path = "\"../../base/data.txt\"";
+    let with = |tokens: &str| tokens.replace("PATH", path);
+    let texts = [
+        ("a path", call("$($m:ident)::+ ; $p:expr", "$($m)::+!($p)", &with("std::include_str; PATH"))),
+        ("a path from the root", call("$(::$m:ident)+ ; $p:expr", "$(::$m)+!($p)", &with("::core::include_str; PATH"))),
+        ("an arrow before", call("$p:literal => $m:ident", "$m!($p)", &with("PATH => include_str"))),
+        ("a colon before", call("m: $m:ident, $p:literal", "$m!($p)", &with("m: include_str, PATH"))),
+        ("braces", call("{$m:ident} $p:literal", "$m!($p)", &with("{include_str} PATH"))),
+        ("a blank", call("$m:ident $p:literal", "$m!($p)", &with("include_str PATH"))),
+        ("its bang and a comma", call("$m:ident !, $p:literal", "$m!($p)", &with("include_str!, PATH"))),
+        ("its bang and an arrow", call("$m:ident ! => $p:literal", "$m!($p)", &with("include_str! => PATH"))),
+        ("its bang as a token", call("$m:ident $b:tt $p:literal", "$m $b ($p)", &with("include_str ! PATH"))),
+        ("its bang in brackets", call("[$m:ident !] $p:literal", "$m!($p)", &with("[include_str!] PATH"))),
+        ("a path and its bang", call("$(::$m:ident)+ !, $p:literal", "$(::$m)+!($p)", &with("::std::include_str!, PATH"))),
+        (
+            "an alias and its bang",
+            format!("use std::include_str as inc;\n\n{}", call("$m:ident !, $p:literal", "$m!($p)", &with("inc!, PATH"))),
+        ),
+        ("two colons after", call("$m:ident :: $p:literal", "$m!($p)", &with("include_str :: PATH"))),
+        ("a dot before", call("$p:literal . $m:ident", "$m!($p)", &with("PATH.include_str"))),
+        (
+            "a call by a path that a macro is given",
+            format!(
+                "#[macro_export]\nmacro_rules! run {{\n    ($m:ident, $p:literal) => {{\n        $m!($p)\n    }};\n}}\n\n{}",
+                call("$p:literal, $($m:ident)::+", "$($m)::+!(include_str, $p)", &with("PATH, run"))
+            ),
+        ),
+        ("a bang from the caller", call("$b:tt $p:literal", "include_str $b ($p)", &with("! PATH"))),
+        (
+            "a bound that captures",
+            format!(
+                "pub fn it<T>(t: T) -> impl Sized + use<T> {{\n    t\n}}\n\n{}",
+                call("$m:ident, $p:literal", "$m!($p)", &with("include_str, PATH"))
+            ),
+        ),
+        (
+            "a macro whose name isn't ASCII",
+            call("$m:ident, $p:literal", "$m!($p)", &with("include_str, PATH")).replace("call", "appel\u{e9}"),
+        ),
+    ];
+    let files: Vec<_> = texts.iter().map(|(what, text)| (*what, [("lone/src/lib.rs", text.as_str())])).collect();
+    breaks_each(&ws, &files.iter().map(|(what, files)| (*what, &files[..])).collect::<Vec<_>>());
+}
+
+#[test]
+fn affected_reads_a_whole_include_in_a_macros_body_as_one_outside_it() {
+    let ws = Ws::new("deleted-macro-body");
+    let lib = |body: &str, args: &str| {
+        format!("macro_rules! m {{\n    ($n:literal) => {{\n        ({body}, $n)\n    }};\n}}\n\npub const T: (&str, &str) = m!({args});\n")
+    };
+    let written = lib("include_str!(\"../../base/data.txt\")", "\"notes.txt\"");
+    let suffix = lib("include_str!(concat!(\"../../base/\", $n, \".txt\"))", "\"data\"");
+    let end = lib("include_str!(concat!(\"../../base/\", $n))", "\"data.txt\"");
+    let whole = lib("include_str!($n)", "\"../../base/data.txt\"");
+    let at = |text| [("lone/src/lib.rs", text)];
+    let [written, suffix, end, whole] = [&written, &suffix, &end, &whole].map(String::as_str);
+    breaks_each(
+        &ws,
+        &[
+            ("a path that is written", &at(written)),
+            ("a `$` before the end", &at(suffix)),
+            ("a `$` at the end", &at(end)),
+            ("a `$` alone", &at(whole)),
+        ],
+    );
+
+    // Another file: the first two can't lead to it, the others can.
+    for (text, gone, code) in [
+        (written, "base/notes.txt", 0),
+        (suffix, "base/notes.json", 0),
+        (suffix, "base/notes.txt", 125),
+        (end, "base/notes.json", 125),
+        (whole, "base/notes.json", 125),
+    ] {
+        ws.write("lone/src/lib.rs", text);
+        ws.write("base/notes.txt", "notes\n");
+        ws.write("base/notes.json", "{}\n");
+        ws.write("base/case.txt", &format!("{gone} {text}"));
+        ws.commit("notes");
+        fs::remove_file(ws.dir.join(gone)).unwrap();
+        let (answer, err) = ws.affected(&["main"]);
+        assert_eq!(answer, Some(code), "{gone} {text}\n{err}");
+        ws.reset();
+    }
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_another_file_of_the_crate_reads_by_a_private_name() {
+    let ws = Ws::new("deleted-private-alias");
+    let lib = "use std::include_str as inc;\n\npub mod m;\n\npub const L: &str = inc!(\"lib.rs\");\n";
+    let at = |m| [("lone/src/lib.rs", lib), ("lone/src/m.rs", m)];
+    breaks_each(
+        &ws,
+        &[
+            ("by its path", &at("pub const T: &str = super::inc!(\"../../base/data.txt\");\n")),
+            ("by a glob", &at("use super::*;\n\npub const T: &str = inc!(\"../../base/data.txt\");\n")),
+            // Neither `include` nor the file's name is in `m.rs`.
+            ("with a path in parts", &at("pub const T: &str = super::inc!(concat!(\"../../base/da\", \"ta.txt\"));\n")),
+            ("by a third name", &at("use super::inc as j;\n\npub const T: &str = j!(concat!(\"../../base/da\", \"ta.txt\"));\n")),
+        ],
+    );
+
+    // It is no name of an include in another crate, and another file is no 125.
+    ws.write(
+        "app/src/lib.rs",
+        "macro_rules! inc {\n    ($p:literal) => {\n        $p\n    };\n}\n\npub const T: &str = inc!(\"notes.txt\");\n",
+    );
+    ws.write("base/notes.txt", "notes\n");
+    ws.commit("notes");
+    fs::remove_file(ws.dir.join("base/notes.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
 #[test]
 fn affected_wont_pass_a_deleted_file_that_a_path_to_its_directory_reaches() {
     let ws = Ws::new("deleted-dir-path");
@@ -1169,6 +1309,15 @@ fn affected_wont_pass_a_deleted_file_that_another_crates_build_script_reads() {
     let commented = manifest("build = 'gen.rs' # the script\n").replacen("[package]", "[ package ] # the crate", 1);
     ws.write("lone/Cargo.toml", &commented);
     ws.commit("comments");
+    breaks(&ws, "base/data.txt", 1);
+
+    // With its key quoted, and without a header.
+    ws.write("lone/Cargo.toml", &manifest("\"build\" = \"gen.rs\"\n"));
+    ws.commit("quoted");
+    breaks(&ws, "base/data.txt", 1);
+    let dotted = "package.name = \"lone\"\npackage.version = \"0.0.0\"\npackage.edition = \"2024\"\npackage.build = \"gen.rs\"\n";
+    ws.write("lone/Cargo.toml", dotted);
+    ws.commit("dotted");
     breaks(&ws, "base/data.txt", 1);
 }
 

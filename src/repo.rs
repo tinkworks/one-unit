@@ -505,9 +505,11 @@ pub(crate) struct Gone {
 /// that name, and the break waits for the build that does.
 ///
 /// - A string that leads to it, in any crate: `#[path]`, or for a file that isn't Rust only an include (under any name
-///   a `use` gives it), a string in a file that hands an include to a macro, or in a build script; an include whose
+///   a `use` gives it), a string in a file with an include among a macro's tokens, or in a build script; an include whose
 ///   path is a `concat!` or a macro's `$name` when its end can be the file's name. A `#[path]` to a directory above a
 ///   Rust file. An include exported under another name may be called with any path.
+/// - The name a private `use` gives an include counts in every file of its crate, which is by directory here: the nearest
+///   one above with a `Cargo.toml`.
 /// - A `mod` of its module, for a Rust file, in its own crate: the nearest directory above with a `Cargo.toml`, or one
 ///   the change deleted, without the crates below it.
 /// - The build script of its crate, when a string there is code that names files (`mod `, `#[path`, `include!`): it can
@@ -530,20 +532,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     let is_crate = |d: &Path| d.join("Cargo.toml").is_file() || deleted_manifests.contains(d);
     let crate_of = |f: &Path| f.ancestors().skip(1).take_while(|d| d.starts_with(top)).find(|d| is_crate(d)).map(Path::to_owned);
 
-    // Ignored files. A directory that is ignored whole, such as `target/`, git names without its files: each is looked
-    // into, but not where cargo builds or npm installs.
-    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
-    let listed = listed.into_iter().map(|f| top.join(f));
-    let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
-    while let Some(dir) = whole.pop() {
-        let skip = dir.file_name().is_none_or(|n| n == "target" || n == "node_modules" || n.as_encoded_bytes().starts_with(b"."));
-        if skip || !dir.is_dir() {
-            continue;
-        }
-        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?)?;
-        ignored.extend(listed.into_iter().map(|f| dir.join(f)));
-    }
-
+    let ignored = ignored(top)?;
     // Any include, whatever follows it on its line or the next: `Names::of` reads its tokens, so a path or a macro's `$name`
     // on another line of the call still counts. Any `path =`, for a `#[path]` to a directory.
     let mut patterns: BTreeSet<String> =
@@ -576,10 +565,10 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     // A build script reads what its strings name.
     let mut scripts: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
     let mut script_of = |dir: PathBuf| scripts.entry(dir).or_insert_with_key(|d| build_script(d)).clone();
-    let mut read: BTreeMap<PathBuf, Option<platforms::Names>> = BTreeMap::new();
-    let mut names = |f: &Path| match fs::read_to_string(f) {
-        // A file the change deleted as well names nothing.
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+    let none = BTreeSet::new();
+    // `None` for a file the change deleted as well: it names nothing. `Some(None)` for one that can't be read.
+    let mut names = |f: &Path, aliases: &BTreeSet<String>| match fs::read_to_string(f) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
         text => {
             let script = crate_of(f).and_then(&mut script_of).is_some_and(|s| s == f);
             let of = |t: String| {
@@ -587,23 +576,26 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
                 let names = if f.file_name().is_some_and(|n| n == "Cargo.toml") {
                     platforms::Names::of_manifest(&fold(&t), &dir)
                 } else {
-                    platforms::Names::of(&fold(&t))
+                    platforms::Names::of_crate(&fold(&t), aliases)
                 };
                 if script { names.reading() } else { names }
             };
-            read.entry(f.to_owned()).or_insert_with(|| text.ok().map(of));
+            Some(text.ok().map(of))
         }
     };
-    for f in anywhere.iter().chain(&manifests).chain(own.values().flatten()) {
-        names(f);
-    }
     let mut builds: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for dir in gone.iter().filter_map(|g| crate_of(g)) {
         if let Some(script) = build_script(&dir) {
-            names(&script);
             builds.insert(dir, script);
         }
     }
+    let mut read: BTreeMap<PathBuf, Option<platforms::Names>> = BTreeMap::new();
+    let to_read: BTreeSet<&PathBuf> = anywhere.iter().chain(&manifests).chain(own.values().flatten()).chain(builds.values()).collect();
+    for f in to_read {
+        read.extend(names(f, &none).map(|n| (f.clone(), n)));
+    }
+    let home = |f: &Path| crate_of(f).unwrap_or_else(|| top.to_owned());
+    read_by_alias(&ignored, case, home, names, &mut read, &mut anywhere)?;
     let links = symlinks(top)?;
 
     for g in gone {
@@ -630,6 +622,60 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
         }
     }
     Ok(found)
+}
+
+/// The Rust files below `top` that git ignores.
+fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    // A directory that is ignored whole, such as `target/`, git names without its files: each is looked
+    // into, but not where cargo builds or npm installs.
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
+    let listed = listed.into_iter().map(|f| top.join(f));
+    let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
+    while let Some(dir) = whole.pop() {
+        let skip = dir.file_name().is_none_or(|n| n == "target" || n == "node_modules" || n.as_encoded_bytes().starts_with(b"."));
+        if skip || !dir.is_dir() {
+            continue;
+        }
+        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?)?;
+        ignored.extend(listed.into_iter().map(|f| dir.join(f)));
+    }
+    Ok(ignored)
+}
+
+/// Reads again, into `read` and `anywhere`, each file that holds a name a `use` in another file of its crate (`home`) gives
+/// an include. They can give it another one, so until there is none that is new.
+fn read_by_alias(
+    ignored: &[PathBuf],
+    case: &[&str],
+    home: impl Fn(&Path) -> PathBuf,
+    mut names: impl FnMut(&Path, &BTreeSet<String>) -> Option<Option<platforms::Names>>,
+    read: &mut BTreeMap<PathBuf, Option<platforms::Names>>,
+    anywhere: &mut BTreeSet<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut aliases: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    loop {
+        let mut more = aliases.clone();
+        for (f, n) in &*read {
+            if let Some(n) = n.as_ref().filter(|n| !n.aliases().is_empty()) {
+                more.entry(home(f)).or_default().extend(n.aliases().iter().cloned());
+            }
+        }
+        if more == aliases {
+            return Ok(());
+        }
+        for (dir, given) in more.iter().filter(|(dir, given)| aliases.get(*dir) != Some(*given)) {
+            // Git may fold only ASCII, so any other letter is any text.
+            let pattern = |a: &String| a.split(|c: char| !c.is_ascii()).map(escape).collect::<Vec<_>>().join(".*");
+            let mut files = grep(dir, case, &given.iter().map(pattern).collect(), &["*.rs"])?;
+            files.extend(ignored.iter().filter(|f| f.starts_with(dir)).cloned());
+            files.retain(|f| home(f) == *dir);
+            for f in &files {
+                read.extend(names(f, given).map(|n| (f.clone(), n)));
+            }
+            anywhere.extend(files);
+        }
+        aliases = more;
+    }
 }
 
 /// Whether the disk `top` is on finds a name in another case.
@@ -677,17 +723,21 @@ fn module(file: &Path) -> Option<&str> {
     if stem == "mod" { file.parent()?.file_name()?.to_str() } else { Some(stem) }
 }
 
-/// The build script of the crate in `dir`, if it has one: `build.rs`, or what `build` in its manifest's `[package]` says.
+/// The build script of the crate in `dir`, if it has one: `build.rs`, or what `package.build` in its manifest says, with
+/// any part of the key in a header and any quoted.
 fn build_script(dir: &Path) -> Option<PathBuf> {
     let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-    let mut package = false;
+    let parts = |key: &str| key.split('.').map(|p| p.trim().trim_matches(['"', '\'']).to_owned()).collect::<Vec<_>>();
+    let mut table = Vec::new();
     let mut named = None;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             // A header's name has no `#`, so what follows one is a comment.
             let header = line.split('#').next().unwrap_or(line).trim_end();
-            package = header.trim_start_matches('[').trim_end_matches(']').trim() == "package";
-        } else if let Some((_, value)) = line.split_once('=').filter(|(key, _)| package && key.trim() == "build") {
+            table = parts(header.trim_start_matches('[').trim_end_matches(']'));
+        } else if let Some((_, value)) =
+            line.split_once('=').filter(|(key, _)| [table.clone(), parts(key)].concat() == ["package", "build"])
+        {
             // The string, or a bare `false` or `true`, before any comment.
             let value = value.trim();
             let value = match value.chars().next() {
