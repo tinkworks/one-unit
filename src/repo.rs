@@ -489,40 +489,158 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
 }
 
 /// Why a file [`gone_but_named`] finds is no pass.
-pub(crate) const GONE: &str = "is gone and a `mod`, `#[path]` or `include!` may still name it behind a cfg that is off";
+pub(crate) const GONE: &str = "is gone and a `mod`, `#[path]`, `include!` or build script may still name it behind a cfg that is off";
 
-/// Those of `sources` that are gone and that a Rust file of their crate (the nearest directory above with a `Cargo.toml`,
-/// its tracked and untracked files) may still name ([`platforms::may_name`]): under a `cfg` that is off, nothing compiled
-/// that name, and the break it is waits for the build that turns it on. A file it can't read may name it.
-pub(crate) fn gone_but_named<'a>(sources: impl IntoIterator<Item = &'a PathBuf>) -> anyhow::Result<BTreeSet<PathBuf>> {
-    let mut by_crate: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
-    for source in sources.into_iter().filter(|s| matches!(s.try_exists(), Ok(false))) {
-        let dir = source.ancestors().skip(1).find(|d| d.join("Cargo.toml").is_file());
-        let dir = dir.with_context(|| format!("can't tell, {} is gone and no directory above it has a Cargo.toml", source.display()))?;
-        by_crate.entry(dir).or_default().push(source);
+/// The files a change deleted that a Rust file may still name, and the files that may.
+#[derive(Debug, Default)]
+pub(crate) struct Gone {
+    pub(crate) named: BTreeSet<PathBuf>,
+    /// The Rust files that may name one: the crates that hold them are to be built.
+    pub(crate) by: BTreeSet<PathBuf>,
+}
+
+/// Those of `files` that are gone and that a Rust file under `top` (tracked, untracked or ignored) may still name, as
+/// [`platforms::Names`] reads it. Under a `cfg` that is off, or in a crate the change doesn't build, nothing compiles
+/// that name, and the break waits for the build that does.
+///
+/// - A string that leads to it, in any crate: `#[path]`, or for a file that isn't Rust only an `include!`,
+///   `include_str!` or `include_bytes!`; an include whose path is a `concat!` or a macro's `$name` when its end can be
+///   the file's name.
+/// - A `mod` of its module, for a Rust file, in its own crate: the nearest directory above with a `Cargo.toml`, or one
+///   the change deleted, without the crates below it.
+/// - The build script of its crate, when a string there is code that names files (`mod `, `#[path`, `include!`): it can
+///   write a `mod` that an `include!` reads.
+///
+/// Git finds the files that hold a name, so each is read once and only those are. A file it can't read may name any.
+/// `changed` is the whole change, for the manifests it deleted.
+pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -> anyhow::Result<Gone> {
+    let gone: Vec<&Path> = files.iter().copied().filter(|f| matches!(f.try_exists(), Ok(false))).collect();
+    let mut found = Gone::default();
+    if gone.is_empty() {
+        return Ok(found);
     }
-    let mut named = BTreeSet::new();
-    for (dir, gone) in by_crate {
-        let files = paths(&git_bytes(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"])?)?;
-        let texts = files.iter().filter_map(|f| match fs::read_to_string(dir.join(f)) {
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            read => Some(read.ok()),
-        });
-        let texts: Vec<Option<String>> = texts.collect();
-        for source in gone {
-            let (Some(file), Some(stem)) = (source.file_name().and_then(|f| f.to_str()), source.file_stem().and_then(|f| f.to_str()))
-            else {
-                named.insert(source.to_owned());
-                continue;
-            };
-            let module = if file == "mod.rs" { source.parent().and_then(Path::file_name).and_then(|d| d.to_str()) } else { Some(stem) };
-            let may = |text: &Option<String>| text.as_deref().is_none_or(|t| module.is_none_or(|m| platforms::may_name(t, m, file)));
-            if texts.iter().any(may) {
-                named.insert(source.to_owned());
-            }
+    let deleted_manifests: BTreeSet<&Path> = changed.iter().filter(|f| f.ends_with("Cargo.toml")).filter_map(|f| f.parent()).collect();
+    let is_crate = |d: &Path| d.join("Cargo.toml").is_file() || deleted_manifests.contains(d);
+    let crate_of = |f: &Path| f.ancestors().skip(1).take_while(|d| d.starts_with(top)).find(|d| is_crate(d)).map(Path::to_owned);
+
+    // Ignored files. A directory that is ignored whole, such as `target/`, git names without its files: only one in a crate
+    // that lost a file is looked into, and not where cargo builds or npm installs.
+    let dirs: BTreeSet<PathBuf> = gone.iter().filter_map(|g| crate_of(g)).collect();
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
+    let listed = listed.into_iter().map(|f| top.join(f));
+    let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
+    while let Some(dir) = whole.pop() {
+        let skip = dir.file_name().is_none_or(|n| n == "target" || n == "node_modules" || n.as_encoded_bytes().starts_with(b"."));
+        if skip || !dirs.iter().any(|d| dir.starts_with(d)) || !dir.is_dir() {
+            continue;
+        }
+        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?)?;
+        ignored.extend(listed.into_iter().map(|f| dir.join(f)));
+    }
+
+    // Any include, whatever follows it on its line or the next: `Names::of` reads its tokens, so a path or a macro's `$name`
+    // on another line of the call still counts.
+    let mut patterns: BTreeSet<String> = ["(^|[^[:alnum:]_])include(_str|_bytes)?([^[:alnum:]_]|$)".to_owned()].into();
+    patterns.extend(gone.iter().filter_map(|g| g.file_name()?.to_str()).map(escape));
+    let mut anywhere = grep(top, &[], &patterns)?;
+    anywhere.extend(ignored.iter().cloned());
+
+    // Each crate that lost a Rust file, with the modules it lost.
+    let mut crates: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for g in gone.iter().filter(|g| g.extension().is_some_and(|e| e == "rs")) {
+        if let (Some(dir), Some(module)) = (crate_of(g), module(g)) {
+            crates.entry(dir).or_default().insert(module.to_owned());
         }
     }
-    Ok(named)
+    let mut own: BTreeMap<&Path, BTreeSet<PathBuf>> = BTreeMap::new();
+    // A crate the change deleted whole has no file left to name one.
+    for (dir, modules) in crates.iter().filter(|(dir, _)| dir.is_dir()) {
+        let mut patterns: BTreeSet<String> = modules.iter().map(|m| escape(m)).collect();
+        patterns.insert("mod[[:space:]]+\\$[[:alnum:]_]+".to_owned());
+        let mut files = grep(dir, &["-w"], &patterns)?;
+        files.extend(ignored.iter().filter(|f| f.starts_with(dir)).cloned());
+        files.retain(|f| crate_of(f).as_deref() == Some(dir.as_path()));
+        own.insert(dir, files);
+    }
+
+    let mut read: BTreeMap<PathBuf, Option<platforms::Names>> = BTreeMap::new();
+    let mut names = |f: &Path| match fs::read_to_string(f) {
+        // A file the change deleted as well names nothing.
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        text => {
+            read.entry(f.to_owned()).or_insert_with(|| text.ok().map(|t| platforms::Names::of(&t)));
+        }
+    };
+    for f in anywhere.iter().chain(own.values().flatten()) {
+        names(f);
+    }
+    let mut builds: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for dir in dirs {
+        if let Some(script) = build_script(&dir) {
+            names(&script);
+            builds.insert(dir, script);
+        }
+    }
+
+    for g in gone {
+        // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
+        let path = g.to_string_lossy().replace('\\', "/");
+        let by_path = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.path(&path)));
+        let mut by: Vec<&PathBuf> = anywhere.iter().filter(by_path).collect();
+        let dir = crate_of(g);
+        if let (Some(dir), Some(module)) = (&dir, module(g).filter(|_| g.extension().is_some_and(|e| e == "rs"))) {
+            let by_mod = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.mod_of(module)));
+            by.extend(own.get(dir.as_path()).into_iter().flatten().filter(by_mod));
+        }
+        let script = dir.as_deref().and_then(|d| builds.get(d));
+        by.extend(script.filter(|s| read.get(*s).is_some_and(|n| n.as_ref().is_none_or(platforms::Names::writes_code))));
+        if !by.is_empty() {
+            found.named.insert(g.to_owned());
+            found.by.extend(by.into_iter().cloned());
+        }
+    }
+    Ok(found)
+}
+
+/// The module a Rust file is: its stem, or for a `mod.rs` its directory's name.
+fn module(file: &Path) -> Option<&str> {
+    let stem = file.file_stem()?.to_str()?;
+    if stem == "mod" { file.parent()?.file_name()?.to_str() } else { Some(stem) }
+}
+
+/// The build script of the crate in `dir`, if it has one: `build.rs`, or what `build` in its manifest says.
+fn build_script(dir: &Path) -> Option<PathBuf> {
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+    let named = manifest.lines().find_map(|l| {
+        let (key, value) = l.split_once('=')?;
+        (key.trim() == "build").then(|| value.trim().trim_matches(['"', '\'']).to_owned())
+    });
+    let script = dir.join(named.as_deref().filter(|n| *n != "false" && *n != "true").unwrap_or("build.rs"));
+    script.is_file().then_some(script)
+}
+
+/// A name as an extended regular expression that matches only it.
+fn escape(name: &str) -> String {
+    name.chars().flat_map(|c| if "\\.[]()*+?{}|^$".contains(c) { vec!['\\', c] } else { vec![c] }).collect()
+}
+
+/// The tracked and untracked `.rs` files below `dir` that hold one of `patterns`, extended regular expressions.
+fn grep(dir: &Path, flags: &[&str], patterns: &BTreeSet<String>) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let mut args = vec!["grep", "-l", "-z", "-I", "--untracked", "-E"];
+    args.extend(flags);
+    for p in patterns {
+        args.extend(["-e", p]);
+    }
+    args.extend(["--", "*.rs"]);
+    let out = Command::new("git").arg("-C").arg(dir).args(&args).stdin(Stdio::null()).output().context("start git")?;
+    // 1 is "nothing matched".
+    anyhow::ensure!(
+        out.status.success() || (out.status.code() == Some(1) && out.stderr.is_empty()),
+        "`git {}` said: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(paths(&out.stdout)?.into_iter().map(|f| dir.join(f)).collect())
 }
 
 /// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched

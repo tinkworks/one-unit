@@ -25,7 +25,7 @@
 //!    of the crate's modules.
 //!
 //! And, with a base, only when each changed file is in a crate that was linted, and a changed source file was read by one of
-//! the passes. Anything else is "can't tell" (125) with its reason: a crate with nothing to document, a target that cargo left
+//! the passes, or is gone and no Rust file may still name it (`repo::gone_but_named`; a crate whose file may is linted too). Anything else is "can't tell" (125) with its reason: a crate with nothing to document, a target that cargo left
 //! out, a crate that doesn't compile below one of them, a file that changed while it was read, cargo or rustdoc ending some other
 //! way. A lint that fails is 1, whatever else can't be told. What holds each part up:
 //!

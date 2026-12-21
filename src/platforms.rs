@@ -593,33 +593,143 @@ impl Source {
 /// Whether the Rust file `text` can name a file that is gone, `file` (its name, such as `x.rs`), whose module is
 /// `module` (`x`, or the directory's name for a `mod.rs`): a `mod module;` under any cfg or in any inline module, a
 /// `mod` whose name a macro gives (`mod $name;`), or a string that ends in `file` (`#[path]`, `include!`). Wider, never
-/// narrower, than rustc: it doesn't place the file in the module tree.
+/// narrower, than rustc: it doesn't place the file in the module tree. [`Names`] reads a file once for many.
 pub fn may_name(text: &str, module: &str, file: &str) -> bool {
-    let (clean, code) = lex(text.as_bytes());
-    let mut i = 0;
-    while let Some(found) = find(&code, i, b"mod") {
-        i = found + 3;
-        if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
-            continue;
+    let names = Names::of(text);
+    names.mod_of(module)
+        || names.strings.iter().any(|(s, _)| s == file || s.ends_with(&format!("/{file}")) || s.ends_with(&format!("\\{file}")))
+}
+
+/// What in a string makes it code that can name a file.
+const WRITTEN: [&str; 5] = ["mod ", "#[path", "include!", "include_str!", "include_bytes!"];
+
+/// What one Rust file can name, from one read of it, so a file is read once however many files are gone. Wider, never
+/// narrower, than rustc: it doesn't place a file in the module tree.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Names {
+    /// The modules a `mod name;` declares, under any cfg or in any inline module.
+    mods: BTreeSet<String>,
+    /// A `mod $name;` in a macro, which can declare any module.
+    any_mod: bool,
+    /// Its string literals, as written, and whether each is the path of an `include!`, `include_str!` or `include_bytes!`.
+    strings: Vec<(String, bool)>,
+    /// The end of each path an include makes with `concat!` or a macro's `$name`: the last piece, when that is a
+    /// string, or `None` when it isn't and the path can be any file.
+    built: Vec<Option<String>>,
+    /// A string holds one of [`WRITTEN`]: code that a build script writes out and an `include!` reads, which can name a
+    /// file of its crate.
+    writes_code: bool,
+}
+
+impl Names {
+    pub fn of(text: &str) -> Names {
+        let (clean, code) = lex(text.as_bytes());
+        let mut names = Names::default();
+        let mut i = 0;
+        while let Some(found) = find(&code, i, b"mod") {
+            i = found + 3;
+            if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
+                continue;
+            }
+            let at = skip_space(&code, found + 3);
+            if code.get(at) == Some(&b'$') {
+                names.any_mod = true;
+                continue;
+            }
+            let (name, len) = mod_name(&code, at);
+            if !name.is_empty() && code.get(skip_space(&code, at + len)) == Some(&b';') {
+                names.mods.insert(name.to_owned());
+            }
         }
-        let at = skip_space(&code, found + 3);
-        if code.get(at) == Some(&b'$') {
-            return true;
+        // A string is a `"` in the code, a run of blanks and the next `"`: the lexer blanked what is inside.
+        let mut quotes = Vec::new();
+        let mut open = None;
+        for (at, &b) in code.iter().enumerate() {
+            if b == b'"' {
+                match open.take() {
+                    None => open = Some(at),
+                    Some(from) => quotes.push((from, at)),
+                }
+            }
         }
-        let (name, len) = mod_name(&code, at);
-        if name == module && code.get(skip_space(&code, at + len)) == Some(&b';') {
-            return true;
+        let mut included = vec![false; quotes.len()];
+        let mut i = 0;
+        while let Some(found) = find(&code, i, b"include") {
+            i = found + 7;
+            if found > 0 && is_ident(code[found - 1]) {
+                continue;
+            }
+            let rest = ident(&code, found);
+            let bang = skip_space(&code, found + rest.len());
+            if !matches!(rest, "include" | "include_str" | "include_bytes") || code.get(bang) != Some(&b'!') {
+                continue;
+            }
+            let at = skip_space(&code, bang + 1);
+            let Some(&open) = code.get(at) else { continue };
+            let shut = match open {
+                b'(' => b')',
+                b'[' => b']',
+                b'{' => b'}',
+                _ => continue,
+            };
+            let end = close(&code, at, open, shut);
+            let inside: Vec<usize> = (0..quotes.len()).filter(|&q| quotes[q].0 > at && quotes[q].1 < end).collect();
+            let args = &code[at + 1..end.saturating_sub(1).max(at + 1)];
+            if find(args, 0, b"concat!").is_some() || args.contains(&b'$') {
+                // The last piece is a string of the `concat!` itself, one bracket in, that only blanks, commas and brackets follow.
+                let depth = |q: usize| {
+                    code[at + 1..quotes[q].0].iter().fold(0i32, |d, b| d + i32::from(b"([{".contains(b)) - i32::from(b")]}".contains(b)))
+                };
+                let trails = |q: usize| code[quotes[q].1 + 1..end].iter().all(|b| b.is_ascii_whitespace() || b",)]}".contains(b));
+                let last = inside.last().filter(|&&q| trails(q) && depth(q) == 1);
+                names.built.push(last.map(|&q| String::from_utf8_lossy(&clean[quotes[q].0 + 1..quotes[q].1]).into_owned()));
+            } else {
+                for q in inside {
+                    included[q] = true;
+                }
+            }
         }
+        for (q, &(from, to)) in quotes.iter().enumerate() {
+            let text = String::from_utf8_lossy(&clean[from + 1..to]).into_owned();
+            names.writes_code |= WRITTEN.iter().any(|w| text.contains(w));
+            names.strings.push((text, included[q]));
+        }
+        names
     }
-    let quoted = format!("{file}\"");
-    let mut i = 0;
-    while let Some(found) = find(&clean, i, quoted.as_bytes()) {
-        i = found + 1;
-        if found > 0 && matches!(clean[found - 1], b'"' | b'/' | b'\\') {
-            return true;
-        }
+
+    /// Whether a `mod` here can declare `module`.
+    pub fn mod_of(&self, module: &str) -> bool {
+        self.any_mod || self.mods.contains(module)
     }
-    false
+
+    /// Whether a path here can lead to `path`, a file that is gone, `/` between its parts and from any directory above
+    /// it: a string whose parts end `path`'s (with a `..` past its start, one with `path`'s file name), the path of an
+    /// include only when `path` isn't a Rust file, or a path an include builds that can end in its name.
+    pub fn path(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let rust = name.rsplit_once('.').is_some_and(|(_, e)| e == "rs");
+        let parts: Vec<&str> = path.split('/').collect();
+        let ends = |s: &str| {
+            let mut wrote: Vec<&str> = s.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+            let up = wrote.iter().take_while(|p| **p == "..").count();
+            wrote.drain(..up);
+            if wrote.contains(&"..") { wrote.last() == Some(&name) } else { !wrote.is_empty() && parts.ends_with(&wrote) }
+        };
+        let strings = self.strings.iter().filter(|(_, included)| rust || *included);
+        strings.map(|(s, _)| s.as_str()).any(ends)
+            || self.built.iter().any(|end| match end.as_deref() {
+                None => true,
+                Some(end) => match end.rsplit(['/', '\\']).next() {
+                    Some(last) if last.len() < end.len() => last.is_empty() || last == name,
+                    _ => name.ends_with(end),
+                },
+            })
+    }
+
+    /// Whether this, as a build script, can write code that names a file of its crate.
+    pub fn writes_code(&self) -> bool {
+        self.writes_code
+    }
 }
 
 /// Reads one Rust file: its comments blanked, strings kept, and its attributes, `cfg!`s and `mod` declarations found
@@ -1303,5 +1413,37 @@ version = "0.1.0"
         assert!(!named("// include!(\"x.rs\");\n"));
         // A `mod.rs` goes by its directory's name.
         assert!(may_name("mod x;\n", "x", "mod.rs"));
+    }
+
+    #[test]
+    fn a_path_leads_to_a_file_that_is_gone_from_any_crate_and_an_include_to_any_file() {
+        let leads = |text: &str, path: &str| Names::of(text).path(path);
+        // From another crate: the parts after the `..`s end the path.
+        assert!(leads("#[path = \"../../a/src/shared.rs\"]\nmod shared;\n", "/w/a/src/shared.rs"));
+        assert!(!leads("#[path = \"../../b/src/shared.rs\"]\nmod shared;\n", "/w/a/src/shared.rs"));
+        assert!(leads("#[path = \"sub/../shared.rs\"]\nmod shared;\n", "/w/a/src/shared.rs"), "a `..` inside: the name only");
+        // A file that isn't Rust only by an include, however it is built.
+        assert!(leads("const A: &str = include_str!(\"data.txt\");\n", "/w/a/src/data.txt"));
+        assert!(leads("const B: &[u8] = include_bytes! { \"../data.txt\" };\n", "/w/a/data.txt"));
+        assert!(!leads("const C: &str = \"data.txt\";\n// include_str!(\"data.txt\")\n", "/w/a/src/data.txt"));
+        assert!(leads("include_str!(concat!(\"da\", \"ta.txt\"))\n", "/w/a/src/data.txt"));
+        assert!(leads("include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/data.txt\"))\n", "/w/a/data.txt"));
+        assert!(!leads("include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"))\n", "/w/a/src/data.txt"));
+        assert!(leads("include_str!(concat!(\"data\", env!(\"EXT\")))\n", "/w/a/src/x.json"), "an end it can't read");
+        assert!(leads("macro_rules! m {\n    ($p:literal) => {\n        include_str!($p)\n    };\n}\n", "/w/a/x.json"));
+        assert!(leads(
+            "macro_rules! m {\n    ($p:literal) => {\n        include_str!(\n            $p\n        )\n    };\n}\n",
+            "/w/a/x.json"
+        ));
+        assert!(leads("const A: &str = include_str !\n(\"data.txt\");\n", "/w/a/src/data.txt"), "blanks before the `!`");
+    }
+
+    #[test]
+    fn a_build_script_writes_code_when_a_string_declares_or_reads_a_file() {
+        let writes = |text: &str| Names::of(text).writes_code();
+        assert!(writes("fn main() {\n    write(\"mod built;\");\n}\n"));
+        assert!(writes("fn main() {\n    write(format!(\"#[path = \\\"{d}/src/built.rs\\\"] mod built;\"));\n}\n"));
+        assert!(writes("fn main() {\n    write(\"include!(\\\"x.rs\\\");\");\n}\n"));
+        assert!(!writes("fn main() {\n    cc::Build::new().include(\"vendor/include\").file(\"a.c\");\n    // mod x;\n}\n"));
     }
 }

@@ -683,6 +683,8 @@ struct Change {
     files: Vec<PathBuf>,
     lists: affected::Lists,
     plan: affected::Plan,
+    /// The deleted files that a Rust file may still name.
+    gone: repo::Gone,
 }
 
 impl Change {
@@ -697,8 +699,11 @@ impl Change {
         anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
         let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
         let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
-        let plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
-        Ok(Self { top, workspace, merge_base, files, lists, plan })
+        let mut plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
+        let kept: Vec<&Path> = files.iter().map(PathBuf::as_path).filter(|f| !lists.ignore.iter().any(|i| f.starts_with(i))).collect();
+        let gone = repo::gone_but_named(&top, &kept, &files)?;
+        plan.add_namers(nodes, &gone.by);
+        Ok(Self { top, workspace, merge_base, files, lists, plan, gone })
     }
 
     /// These files from the git top level, for a message.
@@ -735,9 +740,8 @@ impl Change {
 
         let read: BTreeSet<PathBuf> = reports.iter().flat_map(|r| &r.read).filter_map(|f| f.canonicalize().ok()).collect();
         let sources = self.plan.sources.iter().filter(|f| !unchecked.contains(&f.as_path()));
-        let named = repo::gone_but_named(sources.clone())?;
+        let named: Vec<&Path> = self.gone.named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
         if !named.is_empty() {
-            let named: Vec<&Path> = named.iter().map(PathBuf::as_path).collect();
             reasons.push(format!("{} {} (try -- --all-features)", self.shown(&named), repo::GONE));
         }
         // Any other one that is gone has nothing left to document.
@@ -912,8 +916,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
-    let named = repo::gone_but_named(&plan.sources)?;
-    let named: Vec<&Path> = named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
+    let named: Vec<&Path> = change.gone.named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let mut reasons = Vec::new();
     if !unchecked.is_empty() {
         reasons.push(format!("{} changed and no step covers it", shown(&unchecked)));
