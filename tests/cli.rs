@@ -1007,6 +1007,165 @@ fn affected_wont_pass_a_deleted_file_that_a_macro_includes_on_another_line() {
     assert!(last(&err).contains("lone"), "{err}");
 }
 
+/// A deletion that breaks `lone` (or `app`), whose own files didn't change: `affected` lints it and fails, or can't tell (125)
+/// when it can't find the caller, never passes.
+fn breaks(ws: &Ws, gone: &str, code: i32) {
+    fs::remove_file(ws.dir.join(gone)).unwrap();
+    let (answer, err) = ws.affected(&["main"]);
+    assert_eq!(answer, Some(code), "{err}");
+    if code == 1 {
+        assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, ") && last(&err).contains("lone"), "{err}");
+    } else {
+        assert!(last(&err).contains(&format!("{gone} is gone")), "{err}");
+    }
+    ws.reset();
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_an_include_under_another_name_reads() {
+    let ws = Ws::new("deleted-alias");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/src/lib.rs", "use std::include_str as inc;\n\npub const T: &str = inc!(concat!(\"../../base/da\", \"ta.txt\"));\n");
+    ws.commit("alias");
+    breaks(&ws, "base/data.txt", 1);
+
+    // Re-exported, and called from a crate that has no include of its own: `base`, which exports it, is linted.
+    ws.write("base/src/lib.rs", "pub use std::include_str as text;\n");
+    ws.write("app/src/lib.rs", "pub const T: &str = base::text!(\"../../lone/data.txt\");\n");
+    ws.write("lone/src/lib.rs", "");
+    ws.write("lone/data.txt", "data\n");
+    ws.commit("re-exported");
+    breaks(&ws, "lone/data.txt", 125);
+
+    // A macro that takes the include as a token.
+    ws.write("lone/src/lib.rs", "macro_rules! call {\n    ($m:ident, $p:literal) => {\n        $m!($p)\n    };\n}\n\npub const T: &str = call!(include_str, \"../../base/data.txt\");\n");
+    ws.write("app/src/lib.rs", "");
+    ws.write("base/src/lib.rs", "");
+    ws.commit("token");
+    breaks(&ws, "base/data.txt", 1);
+
+    // An unrelated file is no 125, beside an include under another name.
+    ws.write("lone/src/lib.rs", "use std::include_str as inc;\n\npub const T: &str = inc!(\"../../base/data.txt\");\n");
+    ws.write("base/notes.txt", "notes\n");
+    ws.commit("notes");
+    fs::remove_file(ws.dir.join("base/notes.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_path_to_its_directory_reaches() {
+    let ws = Ws::new("deleted-dir-path");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/src/lib.rs", "#[path = \"../../base/src\"]\nmod x {\n    mod shared;\n}\n");
+    ws.commit("dir");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    // Through `cfg_attr`.
+    ws.write("lone/src/lib.rs", "#[cfg_attr(all(), path = \"../../base/src\")]\nmod x {\n    mod shared;\n}\n");
+    ws.commit("cfg_attr");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_symlink_leads_to() {
+    let ws = Ws::new("deleted-symlink");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/src/lib.rs", "mod shared;\n");
+    std::os::unix::fs::symlink("../../base/src/shared.rs", ws.dir.join("lone/src/shared.rs")).unwrap();
+    ws.commit("link");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    // To its directory, and untracked.
+    ws.write("base/src/common/mod.rs", "pub fn common() {}\n");
+    ws.write("lone/src/lib.rs", "mod common;\n");
+    ws.write("lone/.gitignore", "");
+    ws.commit("dir");
+    std::os::unix::fs::symlink("../../base/src/common", ws.dir.join("lone/src/common")).unwrap();
+    breaks(&ws, "base/src/common/mod.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_manifest_names() {
+    let ws = Ws::new("deleted-manifest-path");
+    ws.write("base/src/tool.rs", "fn main() {}\n");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"../base/src/tool.rs\"\n",
+    );
+    ws.lock();
+    ws.commit("bin");
+    breaks(&ws, "base/src/tool.rs", 1);
+
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"../base/src/shared.rs\"\n",
+    );
+    ws.lock();
+    ws.commit("lib");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_an_ignored_directory_of_another_crate_names() {
+    let ws = Ws::new("deleted-ignored-dir");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/.gitignore", "src/generated/\n");
+    ws.write("lone/src/lib.rs", "mod generated;\n");
+    ws.write("lone/src/generated/mod.rs", "#[path = \"../../../base/src/shared.rs\"]\nmod shared;\n");
+    ws.commit("ignored");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_named_in_another_case_where_the_disk_ignores_case() {
+    let ws = Ws::new("deleted-case");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    if !ws.dir.join("BASE/src/shared.rs").exists() {
+        return;
+    }
+    ws.write("lone/src/lib.rs", "#[path = \"../../base/src/Shared.rs\"]\nmod shared;\n");
+    ws.commit("case");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    ws.write("lone/src/lib.rs", "pub const T: &str = include_str!(\"../../base/src/SHARED.rs\");\n");
+    ws.commit("include");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_another_crates_build_script_reads() {
+    let ws = Ws::new("deleted-build-read");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/build.rs", "fn main() {\n    std::fs::read(\"../base/data.txt\").unwrap();\n}\n");
+    ws.commit("build");
+    breaks(&ws, "base/data.txt", 1);
+
+    // Named in parts.
+    ws.write(
+        "lone/build.rs",
+        "use std::path::Path;\n\nfn main() {\n    std::fs::read(Path::new(\"..\").join(\"base\").join(\"data.txt\")).unwrap();\n}\n",
+    );
+    ws.commit("joined");
+    breaks(&ws, "base/data.txt", 1);
+
+    // A `build` key in another table names no build script.
+    let manifest = |build: &str| {
+        format!("[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n{build}\n[package.metadata.x]\nbuild = \"x.rs\"\n")
+    };
+    ws.write("lone/Cargo.toml", &manifest(""));
+    ws.commit("metadata");
+    breaks(&ws, "base/data.txt", 1);
+
+    // One that `[package]` names.
+    ws.write("lone/Cargo.toml", &manifest("build = \"gen.rs\"\n"));
+    fs::rename(ws.dir.join("lone/build.rs"), ws.dir.join("lone/gen.rs")).unwrap();
+    ws.commit("gen");
+    breaks(&ws, "base/data.txt", 1);
+}
+
 /// A Rust file named with bytes that aren't UTF-8, tracked and ignored, in a repository where another file is gone: git
 /// prints its path, and that is no "can't tell". Only a file system that takes such a name (not macOS) can hold it.
 #[cfg(unix)]

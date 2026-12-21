@@ -590,16 +590,6 @@ impl Source {
     }
 }
 
-/// Whether the Rust file `text` can name a file that is gone, `file` (its name, such as `x.rs`), whose module is
-/// `module` (`x`, or the directory's name for a `mod.rs`): a `mod module;` under any cfg or in any inline module, a
-/// `mod` whose name a macro gives (`mod $name;`), or a string that ends in `file` (`#[path]`, `include!`). Wider, never
-/// narrower, than rustc: it doesn't place the file in the module tree. [`Names`] reads a file once for many.
-pub fn may_name(text: &str, module: &str, file: &str) -> bool {
-    let names = Names::of(text);
-    names.mod_of(module)
-        || names.strings.iter().any(|(s, _)| s == file || s.ends_with(&format!("/{file}")) || s.ends_with(&format!("\\{file}")))
-}
-
 /// What in a string makes it code that can name a file.
 const WRITTEN: [&str; 5] = ["mod ", "#[path", "include!", "include_str!", "include_bytes!"];
 
@@ -616,9 +606,17 @@ pub struct Names {
     /// The end of each path an include makes with `concat!` or a macro's `$name`: the last piece, when that is a
     /// string, or `None` when it isn't and the path can be any file.
     built: Vec<Option<String>>,
+    /// The strings of a `path = "..."` in an attribute (`#[path]`, or in a `cfg_attr`): on an inline module, a directory
+    /// whose files its `mod`s declare.
+    dirs: Vec<String>,
     /// A string holds one of [`WRITTEN`]: code that a build script writes out and an `include!` reads, which can name a
     /// file of its crate.
     writes_code: bool,
+    /// Any string can be a path that is read: an include under no name of its own (a macro takes it as a token), or a
+    /// build script ([`Names::reading`]).
+    reads: bool,
+    /// The paths a manifest names, from the top: where its directory makes them lead.
+    files: Vec<String>,
 }
 
 impl Names {
@@ -653,17 +651,20 @@ impl Names {
             }
         }
         let mut included = vec![false; quotes.len()];
-        let mut i = 0;
-        while let Some(found) = find(&code, i, b"include") {
-            i = found + 7;
-            if found > 0 && is_ident(code[found - 1]) {
-                continue;
+        let macros = names.includes(&code);
+        // Each call, and whether it is a `concat!` that can be a path itself.
+        let bangs = |name: &str| {
+            let after = |found: usize| skip_space(&code, found + name.len());
+            words(&code, name).into_iter().map(after).filter(|&bang| code.get(bang) == Some(&b'!')).collect::<Vec<_>>()
+        };
+        let mut calls: Vec<(usize, bool)> = macros.iter().flat_map(|name| bangs(name)).map(|bang| (bang, false)).collect();
+        if names.reads {
+            calls.extend(bangs("concat").into_iter().map(|bang| (bang, true)));
+            if code.windows(2).any(|w| w[0] == b'$' && is_ident(w[1])) {
+                names.built.push(None);
             }
-            let rest = ident(&code, found);
-            let bang = skip_space(&code, found + rest.len());
-            if !matches!(rest, "include" | "include_str" | "include_bytes") || code.get(bang) != Some(&b'!') {
-                continue;
-            }
+        }
+        for (bang, concat) in calls {
             let at = skip_space(&code, bang + 1);
             let Some(&open) = code.get(at) else { continue };
             let shut = match open {
@@ -675,13 +676,13 @@ impl Names {
             let end = close(&code, at, open, shut);
             let inside: Vec<usize> = (0..quotes.len()).filter(|&q| quotes[q].0 > at && quotes[q].1 < end).collect();
             let args = &code[at + 1..end.saturating_sub(1).max(at + 1)];
-            if find(args, 0, b"concat!").is_some() || args.contains(&b'$') {
+            if concat || find(args, 0, b"concat!").is_some() || args.contains(&b'$') {
                 // The last piece is a string of the `concat!` itself, one bracket in, that only blanks, commas and brackets follow.
                 let depth = |q: usize| {
                     code[at + 1..quotes[q].0].iter().fold(0i32, |d, b| d + i32::from(b"([{".contains(b)) - i32::from(b")]}".contains(b)))
                 };
                 let trails = |q: usize| code[quotes[q].1 + 1..end].iter().all(|b| b.is_ascii_whitespace() || b",)]}".contains(b));
-                let last = inside.last().filter(|&&q| trails(q) && depth(q) == 1);
+                let last = inside.last().filter(|&&q| trails(q) && depth(q) == i32::from(!concat));
                 names.built.push(last.map(|&q| String::from_utf8_lossy(&clean[quotes[q].0 + 1..quotes[q].1]).into_owned()));
             } else {
                 for q in inside {
@@ -689,12 +690,105 @@ impl Names {
                 }
             }
         }
+        let attributes: BTreeSet<usize> = path_values(&code).into_iter().collect();
         for (q, &(from, to)) in quotes.iter().enumerate() {
             let text = String::from_utf8_lossy(&clean[from + 1..to]).into_owned();
             names.writes_code |= WRITTEN.iter().any(|w| text.contains(w));
+            if attributes.contains(&from) {
+                names.dirs.push(text.clone());
+            }
             names.strings.push((text, included[q]));
         }
         names
+    }
+
+    /// The strings of a `Cargo.toml` in `dir` that are a path cargo reads, from `dir`: a target's `path`, and `build`.
+    /// Of any table: a dependency's `path` is a directory, and leads to no file.
+    pub fn of_manifest(text: &str, dir: &str) -> Names {
+        let mut names = Names::default();
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(open) = rest.find(['"', '\'']) {
+                let quote = rest.as_bytes()[open];
+                let tail = &rest[open + 1..];
+                let mut end = None;
+                let mut escaped = false;
+                for (i, b) in tail.bytes().enumerate() {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' && quote == b'"' {
+                        escaped = true;
+                    } else if b == quote {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                let Some(end) = end else { break };
+                let key = rest[..open].trim_end().strip_suffix('=').map(str::trim_end);
+                let key = key.map(|k| k.trim_end_matches(['"', '\'']));
+                if key.is_some_and(|k| k.ends_with("path") || k.ends_with("build")) {
+                    let path = tail[..end].replace("\\\\", "/").replace('\\', "/");
+                    names.files.push(normalize(&if path.starts_with('/') { path } else { format!("{dir}/{path}") }));
+                }
+                rest = &tail[end + 1..];
+            }
+        }
+        names
+    }
+
+    /// This file as one that reads files at a path a string gives: a build script.
+    #[must_use]
+    pub fn reading(mut self) -> Names {
+        self.reads = true;
+        self
+    }
+
+    /// The names an include is called by in `code`: its own, and those a `use` gives it in this file. One exported
+    /// under another name can be called from any file with any path, and one taken as a token, by a macro, with any
+    /// string here: both are noted.
+    fn includes(&mut self, code: &[u8]) -> Vec<String> {
+        let mut includes: Vec<String> = ["include", "include_str", "include_bytes"].map(str::to_owned).into();
+        let mut aliases = Vec::new();
+        for name in ["include", "include_str", "include_bytes"] {
+            for found in words(code, name) {
+                if code.get(skip_space(code, found + name.len())) == Some(&b'!') {
+                    continue;
+                }
+                match use_of(code, found) {
+                    Some(public) => {
+                        let after = skip_space(code, found + name.len());
+                        if ident(code, after) != "as" {
+                            continue;
+                        }
+                        let alias_at = skip_space(code, after + 2);
+                        let alias = ident(code, alias_at);
+                        if public || alias.is_empty() {
+                            self.built.push(None);
+                        } else {
+                            aliases.push(alias_at);
+                            includes.push(alias.to_owned());
+                        }
+                    }
+                    None if token(code, found, name.len()) => self.reads = true,
+                    None => {}
+                }
+            }
+        }
+        // An alias in another `use`, such as a `pub use` of it, goes on to where this can't see; one handed to a macro
+        // can take any string here.
+        for (alias, &at) in includes[3..].iter().zip(&aliases) {
+            for found in words(code, alias).into_iter().filter(|&f| f != at) {
+                if code.get(skip_space(code, found + alias.len())) == Some(&b'!') {
+                    continue;
+                }
+                if use_of(code, found).is_some() {
+                    self.built.push(None);
+                } else if token(code, found, alias.len()) {
+                    self.reads = true;
+                }
+            }
+        }
+        includes
     }
 
     /// Whether a `mod` here can declare `module`.
@@ -703,20 +797,32 @@ impl Names {
     }
 
     /// Whether a path here can lead to `path`, a file that is gone, `/` between its parts and from any directory above
-    /// it: a string whose parts end `path`'s (with a `..` past its start, one with `path`'s file name), the path of an
-    /// include only when `path` isn't a Rust file, or a path an include builds that can end in its name.
+    /// it: a string whose parts end `path`'s (with a `..` past its start, one with `path`'s file name; what follows a
+    /// `=`, as in `rerun-if-changed=`, counts too), the path of an include only when `path` isn't a Rust file and this
+    /// doesn't read others, a path an include builds that can end in its name, or for a Rust file a `#[path]` that
+    /// names a directory above it.
     pub fn path(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         let rust = name.rsplit_once('.').is_some_and(|(_, e)| e == "rs");
         let parts: Vec<&str> = path.split('/').collect();
         let ends = |s: &str| {
-            let mut wrote: Vec<&str> = s.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
-            let up = wrote.iter().take_while(|p| **p == "..").count();
-            wrote.drain(..up);
+            let wrote = wrote(s);
             if wrote.contains(&"..") { wrote.last() == Some(&name) } else { !wrote.is_empty() && parts.ends_with(&wrote) }
         };
-        let strings = self.strings.iter().filter(|(_, included)| rust || *included);
-        strings.map(|(s, _)| s.as_str()).any(ends)
+        let above = |s: &str| {
+            let wrote = wrote(s);
+            let dirs = &parts[..parts.len().saturating_sub(1)];
+            match wrote.last() {
+                None => true,
+                Some(last) if wrote.contains(&"..") => dirs.contains(last),
+                Some(_) => (1..=dirs.len()).any(|k| dirs[..k].ends_with(&wrote)),
+            }
+        };
+        let after_eq = |s: &str| s.rsplit_once('=').is_some_and(|(_, v)| ends(v));
+        let strings = self.strings.iter().filter(|(_, included)| rust || self.reads || *included);
+        strings.map(|(s, _)| s.as_str()).any(|s| ends(s) || after_eq(s))
+            || (rust && self.dirs.iter().any(|d| above(d)))
+            || (!self.files.is_empty() && self.files.contains(&normalize(path)))
             || self.built.iter().any(|end| match end.as_deref() {
                 None => true,
                 Some(end) => match end.rsplit(['/', '\\']).next() {
@@ -955,6 +1061,97 @@ fn skip_visibility(bytes: &[u8], at: usize) -> usize {
     }
     let after = skip_space(bytes, at + 3);
     if bytes.get(after) == Some(&b'(') { skip_space(bytes, close(bytes, after, b'(', b')')) } else { after }
+}
+
+/// The parts of a path as written, without the `..`s it starts with and without `.`s.
+fn wrote(path: &str) -> Vec<&str> {
+    let mut wrote: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+    let up = wrote.iter().take_while(|p| **p == "..").count();
+    wrote.drain(..up);
+    wrote
+}
+
+/// Where `word` is in `code`, as a whole identifier.
+fn words(code: &[u8], word: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while let Some(at) = find(code, i, word.as_bytes()) {
+        i = at + word.len();
+        if (at == 0 || !is_ident(code[at - 1])) && code.get(i).is_none_or(|&b| !is_ident(b)) {
+            found.push(at);
+        }
+    }
+    found
+}
+
+/// Whether `at` is in a `use` declaration, and if so whether it is `pub` (in any form).
+fn use_of(code: &[u8], at: usize) -> Option<bool> {
+    // The nearest `use` before it whose `;` is after it.
+    let start = words(code, "use").into_iter().rfind(|&u| u < at)?;
+    let mut depth = 0usize;
+    for &b in &code[start..at] {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    // `pub`, or `pub(crate)` and the like, just before it.
+    let mut end = code[..start].iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |p| p + 1);
+    if end > 0 && code[end - 1] == b')' {
+        let open = code[..end].iter().rposition(|&b| b == b'(').unwrap_or(0);
+        end = code[..open].iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |p| p + 1);
+    }
+    Some(code[..end].ends_with(b"pub") && (end == 3 || !is_ident(code[end - 4])))
+}
+
+/// Whether the identifier at `at`, `len` long, stands alone as a macro's argument: `(`, `,` or `[` before it, and `,`,
+/// `)` or `]` after it.
+fn token(code: &[u8], at: usize, len: usize) -> bool {
+    let before = code[..at].iter().rposition(|b| !b.is_ascii_whitespace()).map(|p| code[p]);
+    let after = code.get(skip_space(code, at + len));
+    before.is_some_and(|b| b"(,[{".contains(&b)) && after.is_some_and(|b| b",)]}".contains(b))
+}
+
+/// Where the string of each `path = "..."` in an attribute starts: its opening quote in `code`.
+fn path_values(code: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for at in words(code, "path") {
+        let eq = skip_space(code, at + 4);
+        if code.get(eq) != Some(&b'=') || code.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let mut quote = skip_space(code, eq + 1);
+        if code.get(quote) == Some(&b'r') {
+            quote += 1;
+            while code.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+        }
+        if code.get(quote) != Some(&b'"') {
+            continue;
+        }
+        // Inside `#[...]`, or a `cfg_attr(...)` there: back over brackets to the one that opens it.
+        let mut depth = 0usize;
+        let mut i = at;
+        let attribute = loop {
+            let Some(prev) = i.checked_sub(1) else { break false };
+            i = prev;
+            match code[i] {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' if depth == 0 => {}
+                b'[' if depth == 0 => break code[..i].ends_with(b"#") || code[..i].ends_with(b"#!"),
+                b'{' | b';' if depth == 0 => break false,
+                b'(' | b'[' | b'{' => depth -= 1,
+                _ => {}
+            }
+        };
+        if attribute {
+            found.push(quote);
+        }
+    }
+    found
 }
 
 fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -1398,7 +1595,10 @@ version = "0.1.0"
 
     #[test]
     fn a_file_that_is_gone_is_named_by_a_mod_under_any_cfg_a_macro_or_a_path() {
-        let named = |text: &str| may_name(text, "x", "x.rs");
+        let named = |text: &str| {
+            let names = Names::of(text);
+            names.mod_of("x") || names.path("/w/a/gen/x.rs")
+        };
         // Under a feature that is off, or a platform, or in an inline module: rustc doesn't read it, so this has to.
         assert!(named("#[cfg(feature = \"x\")]\nmod x;\n"));
         assert!(named("#[cfg(target_os = \"windows\")]\npub(crate) mod x ;\n"));
@@ -1412,7 +1612,7 @@ version = "0.1.0"
         assert!(!named("include!(\"yx.rs\");\nconst S: &str = \"mod x;\";\n"));
         assert!(!named("// include!(\"x.rs\");\n"));
         // A `mod.rs` goes by its directory's name.
-        assert!(may_name("mod x;\n", "x", "mod.rs"));
+        assert!(Names::of("mod x;\n").mod_of("x"));
     }
 
     #[test]
@@ -1436,6 +1636,66 @@ version = "0.1.0"
             "/w/a/x.json"
         ));
         assert!(leads("const A: &str = include_str !\n(\"data.txt\");\n", "/w/a/src/data.txt"), "blanks before the `!`");
+    }
+
+    #[test]
+    fn an_include_under_another_name_or_handed_to_a_macro_reads_its_path() {
+        let leads = |text: &str, path: &str| Names::of(text).path(path);
+        // A `use` gives it a name in this file.
+        assert!(leads("use std::include_str as inc;\nconst A: &str = inc!(\"data.txt\");\n", "/w/a/src/data.txt"));
+        let grouped = "use std::{concat, include_bytes as bytes};\nconst A: &[u8] = bytes!(concat!(\"da\", \"ta.txt\"));\n";
+        assert!(leads(grouped, "/w/a/src/data.txt"));
+        assert!(!leads("use std::include_str as inc;\nconst A: &str = inc!(\"a.txt\");\nconst B: &str = \"b.txt\";\n", "/w/b.txt"));
+        assert!(!leads("use std::include_str;\nconst B: &str = \"b.txt\";\n", "/w/b.txt"), "under its own name");
+        // Exported under another name, or that name used but not called: any path, from anywhere.
+        assert!(leads("pub use std::include_str as text;\n", "/w/a/x.json"));
+        assert!(leads("#[doc(hidden)]\npub(crate) use std::include_str as text;\n", "/w/a/x.json"));
+        assert!(leads("use std::include_str as inc;\npub(crate) use inc;\n", "/w/a/x.json"));
+        // A token for a macro: any string here, and any `concat!`.
+        assert!(leads("call!(include_str, \"../data.txt\");\n", "/w/a/data.txt"));
+        assert!(leads("call!(include_bytes, concat!(\"da\", \"ta.txt\"));\n", "/w/a/data.txt"));
+        assert!(!leads("call!(include_str, \"../data.txt\");\n", "/w/a/notes.txt"));
+        // Not a method, a field or a variable of that name.
+        let other = "fn f(include: bool) {\n    b.include(\"x\");\n    S { include: true };\n    let n = concat!(\"a\", $x);\n}\n";
+        assert!(!leads(other, "/w/a/x"));
+        let after = "fn f() {}\nuse std::include_str as inc;\nconst A: &str = inc!(\"a.txt\");\nconst B: &str = \"b.txt\";\n";
+        assert!(!leads(after, "/w/b.txt"), "a private `use` after an item");
+        assert!(leads("fn f() {}\npub(crate) use std::include_str as inc;\n", "/w/b.txt"));
+        assert!(!leads("fn republic() {}\nuse std::include_str as inc;\nconst B: &str = \"b.txt\";\n", "/w/b.txt"));
+    }
+
+    #[test]
+    fn a_path_to_a_directory_leads_to_the_rust_files_below_it() {
+        let leads = |text: &str, path: &str| Names::of(text).path(path);
+        let inline = "#[path = \"../../a/src\"]\nmod x {\n    mod shared;\n}\n";
+        assert!(leads(inline, "/w/a/src/shared.rs"));
+        assert!(leads(inline, "/w/a/src/deep/shared.rs"));
+        assert!(!leads(inline, "/w/b/src/shared.rs"));
+        assert!(!leads(inline, "/w/a/src/data.txt"), "only a Rust file");
+        assert!(leads("#[cfg_attr(unix, path = r\"../../a/src\")]\nmod x {\n    mod shared;\n}\n", "/w/a/src/shared.rs"));
+        // Not a `path =` outside an attribute, nor a string elsewhere that names a directory.
+        assert!(!leads("fn f() {\n    let path = \"../../a/src\";\n}\n", "/w/a/src/shared.rs"));
+        assert!(!leads("const S: &str = \"../../a/src\";\n", "/w/a/src/shared.rs"));
+    }
+
+    #[test]
+    fn a_build_script_or_a_manifest_reads_what_a_string_names() {
+        let script = |text: &str, path: &str| Names::of(text).reading().path(path);
+        let reads = "fn main() {\n    std::fs::read(\"../a/data.txt\").unwrap();\n}\n";
+        assert!(script(reads, "/w/a/data.txt"));
+        assert!(!Names::of(reads).path("/w/a/data.txt"), "not read by a file that isn't a build script");
+        assert!(script("fn main() {\n    read(Path::new(\"..\").join(\"a\").join(\"data.txt\"));\n}\n", "/w/a/data.txt"));
+        assert!(script("fn main() {\n    println!(\"cargo:rerun-if-changed=../a/data.txt\");\n}\n", "/w/a/data.txt"));
+        assert!(!script(reads, "/w/a/notes.txt"));
+        // From the manifest's directory, so `src/main.rs` is its own.
+        let manifest = |text: &str, path: &str| Names::of_manifest(text, "/w/b").path(path);
+        assert!(manifest("[lib]\npath = \"../a/src/shared.rs\"\n", "/w/a/src/shared.rs"));
+        assert!(manifest("[[bin]]\nname = 'tool'\npath = '..\\a\\tool.rs'\n", "/w/a/tool.rs"));
+        assert!(manifest("[package]\nbuild = \"../gen/build.rs\"\n", "/w/gen/build.rs"));
+        assert!(manifest("bin = [{ name = \"t\", path = \"src/t.rs\" }]\n", "/w/b/src/t.rs"));
+        assert!(!manifest("bin = [{ name = \"t\", path = \"src/t.rs\" }]\n", "/w/a/src/t.rs"));
+        assert!(!manifest("[package]\nname = \"shared.rs\"\nreadme = \"README.md\"\ninclude = [\"t.rs\"]\n", "/w/b/README.md"));
+        assert!(!manifest("[package]\nname = \"shared.rs\"\n", "/w/b/shared.rs"));
     }
 
     #[test]
