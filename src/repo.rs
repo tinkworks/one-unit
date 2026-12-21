@@ -15,6 +15,7 @@ use crate::depinfo::{self, Artifact};
 use crate::range::{Commit, Range};
 use crate::{cargo, say};
 use one_unit::deps::{self, Features};
+use one_unit::platforms;
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
 pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -441,7 +442,7 @@ pub(crate) fn manifest_dirs(top: &Path, changed: &[PathBuf]) -> Vec<PathBuf> {
     above.into_iter().filter(|dir| has_one(dir)).map(Path::to_owned).collect()
 }
 
-/// Those of `sources` that rustc didn't read for any of `artifacts`. One that is gone has nothing left to compile.
+/// Those of `sources` that rustc didn't read for any of `artifacts`. One that is gone is left to [`gone_but_named`].
 /// An artifact whose dep-info can't be found or read counts as having read nothing.
 pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) -> BTreeSet<PathBuf> {
     let mut unread: BTreeSet<PathBuf> = sources.iter().filter(|s| !matches!(s.try_exists(), Ok(false))).cloned().collect();
@@ -458,6 +459,43 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
         unread.retain(|s| !resolved.contains(s));
     }
     unread
+}
+
+/// Why a file [`gone_but_named`] finds is no pass.
+pub(crate) const GONE: &str = "is gone and a `mod`, `#[path]` or `include!` may still name it behind a cfg that is off";
+
+/// Those of `sources` that are gone and that a Rust file of their crate (the nearest directory above with a `Cargo.toml`,
+/// its tracked and untracked files) may still name ([`platforms::may_name`]): under a `cfg` that is off, nothing compiled
+/// that name, and the break it is waits for the build that turns it on. A file it can't read may name it.
+pub(crate) fn gone_but_named<'a>(sources: impl IntoIterator<Item = &'a PathBuf>) -> anyhow::Result<BTreeSet<PathBuf>> {
+    let mut by_crate: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    for source in sources.into_iter().filter(|s| matches!(s.try_exists(), Ok(false))) {
+        let dir = source.ancestors().skip(1).find(|d| d.join("Cargo.toml").is_file());
+        let dir = dir.with_context(|| format!("can't tell, {} is gone and no directory above it has a Cargo.toml", source.display()))?;
+        by_crate.entry(dir).or_default().push(source);
+    }
+    let mut named = BTreeSet::new();
+    for (dir, gone) in by_crate {
+        let files = git(dir, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.rs"])?;
+        let texts = files.split('\0').filter(|f| !f.is_empty()).filter_map(|f| match fs::read_to_string(dir.join(f)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            read => Some(read.ok()),
+        });
+        let texts: Vec<Option<String>> = texts.collect();
+        for source in gone {
+            let (Some(file), Some(stem)) = (source.file_name().and_then(|f| f.to_str()), source.file_stem().and_then(|f| f.to_str()))
+            else {
+                named.insert(source.to_owned());
+                continue;
+            };
+            let module = if file == "mod.rs" { source.parent().and_then(Path::file_name).and_then(|d| d.to_str()) } else { Some(stem) };
+            let may = |text: &Option<String>| text.as_deref().is_none_or(|t| module.is_none_or(|m| platforms::may_name(t, m, file)));
+            if texts.iter().any(may) {
+                named.insert(source.to_owned());
+            }
+        }
+    }
+    Ok(named)
 }
 
 /// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched

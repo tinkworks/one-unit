@@ -590,6 +590,38 @@ impl Source {
     }
 }
 
+/// Whether the Rust file `text` can name a file that is gone, `file` (its name, such as `x.rs`), whose module is
+/// `module` (`x`, or the directory's name for a `mod.rs`): a `mod module;` under any cfg or in any inline module, a
+/// `mod` whose name a macro gives (`mod $name;`), or a string that ends in `file` (`#[path]`, `include!`). Wider, never
+/// narrower, than rustc: it doesn't place the file in the module tree.
+pub fn may_name(text: &str, module: &str, file: &str) -> bool {
+    let (clean, code) = lex(text.as_bytes());
+    let mut i = 0;
+    while let Some(found) = find(&code, i, b"mod") {
+        i = found + 3;
+        if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
+            continue;
+        }
+        let at = skip_space(&code, found + 3);
+        if code.get(at) == Some(&b'$') {
+            return true;
+        }
+        let (name, len) = mod_name(&code, at);
+        if name == module && code.get(skip_space(&code, at + len)) == Some(&b';') {
+            return true;
+        }
+    }
+    let quoted = format!("{file}\"");
+    let mut i = 0;
+    while let Some(found) = find(&clean, i, quoted.as_bytes()) {
+        i = found + 1;
+        if found > 0 && matches!(clean[found - 1], b'"' | b'/' | b'\\') {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reads one Rust file: its comments blanked, strings kept, and its attributes, `cfg!`s and `mod` declarations found
 /// outside strings. A file with no `cfg` that names one of [`FIXED`] has no cfg a target fixes, so only its `mod`
 /// declarations matter: they are read line by line.
@@ -1252,5 +1284,24 @@ version = "0.1.0"
         let files =
             [("crates/plain/src/lib.rs", "mod r#type;\n"), ("crates/plain/src/type.rs", "#[cfg(target_os = \"macos\")]\nfn f() {}\n")];
         assert_eq!(filters(&crates(PLAIN), &files)["plain"], "(binary_id(=plain) & test(/^(?:type)(?:::|$)/))");
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_named_by_a_mod_under_any_cfg_a_macro_or_a_path() {
+        let named = |text: &str| may_name(text, "x", "x.rs");
+        // Under a feature that is off, or a platform, or in an inline module: rustc doesn't read it, so this has to.
+        assert!(named("#[cfg(feature = \"x\")]\nmod x;\n"));
+        assert!(named("#[cfg(target_os = \"windows\")]\npub(crate) mod x ;\n"));
+        assert!(named("mod inner {\n    mod r#x;\n}\n"));
+        assert!(named("macro_rules! m {\n    ($n:ident) => {\n        mod $n;\n    };\n}\n"));
+        assert!(named("#[path = \"gen/x.rs\"]\nmod other;\n"));
+        assert!(named("include!(\"x.rs\");\n"));
+        assert!(named("include!(r\"..\\x.rs\");\n"));
+        // Not: another module, an inline one, a comment, a name that only ends the same way.
+        assert!(!named("mod y;\nmod xx;\nmod x {}\n// mod x;\n/* mod x; */\nfn x() {}\n"));
+        assert!(!named("include!(\"yx.rs\");\nconst S: &str = \"mod x;\";\n"));
+        assert!(!named("// include!(\"x.rs\");\n"));
+        // A `mod.rs` goes by its directory's name.
+        assert!(may_name("mod x;\n", "x", "mod.rs"));
     }
 }

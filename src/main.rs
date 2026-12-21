@@ -709,7 +709,12 @@ impl Change {
 
         let read: BTreeSet<PathBuf> = reports.iter().flat_map(|r| &r.read).filter_map(|f| f.canonicalize().ok()).collect();
         let sources = self.plan.sources.iter().filter(|f| !unchecked.contains(&f.as_path()));
-        // One that is gone has nothing left to document.
+        let named = repo::gone_but_named(sources.clone())?;
+        if !named.is_empty() {
+            let named: Vec<&Path> = named.iter().map(PathBuf::as_path).collect();
+            reasons.push(format!("{} {} (try -- --all-features)", self.shown(&named), repo::GONE));
+        }
+        // Any other one that is gone has nothing left to document.
         let unread: Vec<&Path> = sources.filter(|f| f.canonicalize().is_ok_and(|f| !read.contains(&f))).map(PathBuf::as_path).collect();
         if !unread.is_empty() {
             let texts = read.iter().filter_map(|f| std::fs::read_to_string(f).ok());
@@ -881,6 +886,8 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
+    let named = repo::gone_but_named(&plan.sources)?;
+    let named: Vec<&Path> = named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let mut reasons = Vec::new();
     if !unchecked.is_empty() {
         reasons.push(format!("{} changed and no step covers it", shown(&unchecked)));
@@ -888,6 +895,10 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     if !unread.is_empty() {
         let hint = if all_features { "" } else { " (try --all-features)" };
         reasons.push(format!("{} changed and nothing compiled it{hint}", shown(&unread)));
+    }
+    if !named.is_empty() {
+        let hint = if all_features { "" } else { " (try --all-features)" };
+        reasons.push(format!("{} {}{hint}", shown(&named), repo::GONE));
     }
     if !untested.is_empty() {
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
