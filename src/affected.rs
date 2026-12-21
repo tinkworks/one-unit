@@ -119,6 +119,17 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    /// Builds the members that hold one of `files` too, with clippy: a file of theirs may name one the change deleted.
+    pub(crate) fn add_namers(&mut self, nodes: &[Node], files: &BTreeSet<PathBuf>) {
+        let mut dependents: BTreeSet<Krate> = self.dependents.drain(..).collect();
+        for o in files.iter().filter_map(|f| owner(nodes, f)).filter(|&o| nodes[o].member) {
+            if !self.changed.contains(&nodes[o].krate) {
+                dependents.insert(nodes[o].krate.clone());
+            }
+        }
+        self.dependents = dependents.into_iter().collect();
+    }
+
     /// What a passing run still doesn't vouch for.
     pub(crate) fn unchecked(&self) -> Vec<&Path> {
         let mut files: BTreeSet<&Path> = self.path_crates.iter().chain(&self.unloaded).chain(&self.outside).map(PathBuf::as_path).collect();

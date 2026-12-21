@@ -242,9 +242,13 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   read are in the dep-info it writes for every target clippy checks. One that clippy compiled only because a
   dependent turns a feature on, and the tests didn't, is named too, unless its target has no tests of its own (most
   examples and benches). `--ignore` applies, for a file that only a test reads, such as `tests/ui/*.rs`. A deleted
-  file has nothing left to compile, and is not one of these, when no Rust file of its crate may still name it: a
-  `mod` of its name under any `cfg` or from a macro (`mod $name;`), or a string that ends in its name (`#[path]`,
-  `include!`). One that may is named as gone, since the build that turns that `cfg` on is broken.
+  file has nothing left to compile, and is not one of these, when no Rust file may still name it (tracked, untracked
+  or ignored): in any crate, a string that leads to it (`#[path]`, or for a file that isn't Rust only the path of an
+  `include!`, `include_str!` or `include_bytes!`, and one an include builds with `concat!` or a macro's `$name` when
+  its end can be the file's name); in its own crate, a `mod` of its name under any `cfg` or from a macro (`mod
+  $name;`), or a build script that writes code naming files (`mod `, `#[path`, `include!` in a string). A crate whose
+  file may name it is linted too, and one that still may after that is named as gone, since the build that turns
+  that `cfg` on is broken.
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.

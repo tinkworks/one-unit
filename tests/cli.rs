@@ -832,6 +832,105 @@ fn affected_wont_pass_a_deleted_file_that_a_mod_behind_a_feature_still_names() {
 }
 
 #[test]
+fn affected_builds_the_crate_that_names_a_deleted_file_of_another_with_a_path() {
+    let ws = Ws::new("deleted-path");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/src/lib.rs", "#[path = \"../../base/src/shared.rs\"]\nmod shared;\n");
+    ws.commit("shared");
+
+    // Only `base` changed, and `cargo check -p lone` is broken.
+    fs::remove_file(ws.dir.join("base/src/shared.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app, lone"), "{err}");
+
+    // Behind a feature that is off, `lone` builds and still names it.
+    ws.reset();
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+    ws.write("lone/src/lib.rs", "#[cfg(feature = \"x\")]\n#[path = \"../../base/src/shared.rs\"]\nmod shared;\n");
+    ws.lock();
+    ws.commit("gated");
+    fs::remove_file(ws.dir.join("base/src/shared.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("base/src/shared.rs is gone and a `mod`"), "{err}");
+    assert!(last(&err).contains("clippy app, lone)"), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_an_include_behind_a_feature_still_reads() {
+    let ws = Ws::new("deleted-include");
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+    let reads = "#[cfg(feature = \"x\")]\npub const A: &str = include_str!(\"data.txt\");\n\
+                 #[cfg(feature = \"x\")]\npub const B: &[u8] = include_bytes!(concat!(\"spl\", \"it.bin\"));\n\
+                 pub const C: &str = \"notes.txt\";\n";
+    ws.write("lone/src/lib.rs", reads);
+    ws.write("lone/src/data.txt", "data\n");
+    ws.write("lone/src/split.bin", "bin\n");
+    ws.write("lone/src/notes.txt", "notes\n");
+    ws.lock();
+    ws.commit("reads");
+
+    // Not a Rust file, and only `--features x` reads it.
+    fs::remove_file(ws.dir.join("lone/src/data.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/data.txt is gone"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(1), "{err}");
+    ws.reset();
+
+    // A name that `concat!` puts together.
+    fs::remove_file(ws.dir.join("lone/src/split.bin")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/split.bin is gone"), "{err}");
+    ws.reset();
+
+    // A string that isn't the path of an include names no file that isn't Rust.
+    fs::remove_file(ws.dir.join("lone/src/notes.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_generated_or_ignored_code_may_name() {
+    let ws = Ws::new("deleted-generated");
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+    ws.write("lone/src/lib.rs", "mod ignored;\n#[cfg(feature = \"x\")]\ninclude!(concat!(env!(\"OUT_DIR\"), \"/mods.rs\"));\n");
+    let build = "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 std::fs::write(format!(\"{out}/mods.rs\"), \"mod built;\").unwrap();\n}\n";
+    ws.write("lone/build.rs", build);
+    ws.write("lone/src/built.rs", "pub fn built() {}\n");
+    ws.write("lone/src/gated.rs", "pub fn gated() {}\n");
+    ws.write("lone/.gitignore", "src/ignored.rs\n");
+    ws.write("lone/src/ignored.rs", "#[cfg(feature = \"x\")]\nmod gated;\n");
+    ws.lock();
+    ws.commit("generated");
+
+    // The build script writes the `mod` that `include!` reads.
+    fs::remove_file(ws.dir.join("lone/src/built.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/built.rs is gone"), "{err}");
+    ws.reset();
+
+    // Git ignores the file that holds the `mod`, and cargo compiles it.
+    fs::remove_file(ws.dir.join("lone/src/gated.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/gated.rs is gone"), "{err}");
+    ws.reset();
+
+    // A deletion outside the crate with the build script passes.
+    ws.write("base/src/old.rs", "");
+    ws.commit("old");
+    fs::remove_file(ws.dir.join("base/src/old.rs")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
 fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependency() {
     let ws = Ws::new("workspace-deps");
     let root = |deps: &str, rest: &str| {
