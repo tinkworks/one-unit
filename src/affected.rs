@@ -651,4 +651,161 @@ mod tests {
         assert_eq!(strs(&Vec::from_iter(who_uses(&nodes, &BTreeSet::from([3])))), ["b", "user"]);
         assert!(who_uses(&nodes, &BTreeSet::new()).is_empty());
     }
+
+    /// `one_unit::reach` answers wider than `plan`, never narrower: on generated workspaces, each crate the plan names is in
+    /// its answer, and what the plan can't vouch for is every crate. Sizes are bounded and the seed is fixed.
+    mod reach_is_never_narrower {
+        use super::*;
+        use one_unit::reach::{self, Manifest, Package, Reach};
+
+        /// `SplitMix64`: enough to pick shapes, and the same cases on every run.
+        struct Picks(u64);
+
+        impl Picks {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                usize::try_from((z ^ (z >> 31)) % u64::try_from(n).expect("small")).expect("small")
+            }
+
+            fn one<'a>(&mut self, of: &'a [String]) -> &'a str {
+                &of[self.below(of.len())]
+            }
+        }
+
+        /// A workspace of up to 6 members, some inside others, with edges to earlier ones, and `reads` that name files,
+        /// directories and places in no crate, written with `..` and `.`.
+        struct Case {
+            dirs: Vec<String>,
+            deps: Vec<Vec<(usize, bool)>>,
+            reads: Vec<Vec<String>>,
+            changed: Vec<String>,
+        }
+
+        fn case(picks: &mut Picks) -> Case {
+            let n = 1 + picks.below(6);
+            let mut dirs: Vec<String> = Vec::new();
+            for i in 0..n {
+                let dir = if i > 0 && picks.below(4) == 0 { format!("{}/c{i}", dirs[picks.below(i)]) } else { format!("c{i}") };
+                dirs.push(dir);
+            }
+            let mut deps = vec![Vec::new(); n];
+            for (i, uses) in deps.iter_mut().enumerate() {
+                for to in 0..i {
+                    if picks.below(3) == 0 {
+                        uses.push((to, picks.below(3) == 0));
+                    }
+                }
+            }
+            let mut places: Vec<String> = ["shared", "shared/x.txt", "docs", "README.md"].map(str::to_owned).to_vec();
+            for dir in &dirs {
+                places.extend(["", "/data", "/data/f.txt", "/src/lib.rs", "/tests"].map(|tail| format!("{dir}{tail}")));
+            }
+            let reads = dirs
+                .iter()
+                .map(|dir| {
+                    let up = "../".repeat(dir.split('/').count());
+                    let count = picks.below(3);
+                    (0..count)
+                        .map(|_| {
+                            let to = picks.one(&places);
+                            match picks.below(3) {
+                                0 => format!("{up}{to}"),
+                                1 => format!("./{up}x/../{to}/"),
+                                _ => format!("{up}.//{to}"),
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut files: Vec<String> =
+                ["shared/x.txt", "shared/y", "shared", "docs/a.md", "README.md", "clippy.toml"].map(str::to_owned).to_vec();
+            for dir in &dirs {
+                files.extend(["/src/lib.rs", "/data/f.txt", "/tests/t.rs", "/clippy.toml"].map(|tail| format!("{dir}{tail}")));
+            }
+            let changed = (0..=picks.below(3)).map(|_| picks.one(&files).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
+            Case { dirs, deps, reads, changed }
+        }
+
+        /// The plan, as `affected` makes it from cargo's graph, and the read paths as `repo::lists` resolves them.
+        fn planned(case: &Case) -> Plan {
+            let root = Path::new("/w");
+            let nodes: Vec<Node> = (0..case.dirs.len())
+                .map(|i| Node {
+                    krate: Krate { name: format!("p{i}"), id: format!("p{i}") },
+                    version: "0.1.0".into(),
+                    source: None,
+                    dir: Some(root.join(&case.dirs[i])),
+                    member: true,
+                    deps: case.deps[i].iter().map(|&(to, dev)| Dep { to, dev }).collect(),
+                    lists: Vec::new(),
+                })
+                .collect();
+            let mut reads = Vec::new();
+            for (by, paths) in case.reads.iter().enumerate() {
+                for path in paths {
+                    let mut at = root.join(&case.dirs[by]);
+                    for part in Path::new(path).components() {
+                        match part {
+                            std::path::Component::ParentDir => drop(at.pop()),
+                            std::path::Component::CurDir => {}
+                            part => at.push(part),
+                        }
+                    }
+                    reads.push(Read { path: at, by, edited: false });
+                }
+            }
+            let changed: Vec<PathBuf> = case.changed.iter().map(|c| root.join(c)).collect();
+            let mut manifests: Vec<PathBuf> = nodes.iter().filter_map(|n| n.dir.clone()).collect();
+            manifests.push(root.into());
+            plan(root, &nodes, &changed, &Narrowed::default(), &manifests, &Lists { reads, ..Lists::default() })
+        }
+
+        fn reached(case: &Case) -> Reach {
+            let names: Vec<String> = (0..case.dirs.len()).map(|i| format!("p{i}")).collect();
+            let mut lock = String::from("version = 4\n");
+            for (name, deps) in names.iter().zip(&case.deps) {
+                let list: String = deps.iter().map(|&(to, _)| format!(" \"{}\",\n", names[to])).collect::<Vec<_>>().concat();
+                let list = if list.is_empty() { String::new() } else { format!("dependencies = [\n{list}]\n") };
+                lock.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n{list}"));
+            }
+            let texts: Vec<String> = names
+                .iter()
+                .zip(&case.reads)
+                .map(|(name, reads)| {
+                    let list = reads.iter().map(|r| format!(" \"{r}\",\n")).collect::<Vec<_>>().concat();
+                    format!("[package]\nname = \"{name}\"\n\n[package.metadata.one-unit]\nreads = [\n{list}]\n")
+                })
+                .collect();
+            let packages: Vec<Package<'_>> = names.iter().zip(&case.dirs).map(|(name, dir)| Package { name, dir }).collect();
+            let manifests: Vec<Manifest<'_>> = names.iter().zip(&texts).map(|(name, text)| Manifest { name, text }).collect();
+            let changed: Vec<&str> = case.changed.iter().map(String::as_str).collect();
+            reach::reach_reading(&lock, None, &packages, &manifests, &changed)
+        }
+
+        #[test]
+        fn on_generated_workspaces() {
+            let mut picks = Picks(71);
+            let mut narrowed = 0;
+            for _ in 0..2000 {
+                let case = case(&mut picks);
+                let plan = planned(&case);
+                let at = || format!("dirs {:?}, deps {:?}, reads {:?}, changed {:?}", case.dirs, case.deps, case.reads, case.changed);
+                match reached(&case) {
+                    Reach::Everything(_) => {}
+                    Reach::Crates { changed, dependents } => {
+                        narrowed += 1;
+                        assert!(plan.unchecked().is_empty(), "the plan vouches for less: {plan:?}; {}", at());
+                        for krate in plan.changed.iter().chain(&plan.dependents) {
+                            let name = &krate.name;
+                            assert!(changed.contains(name) || dependents.contains(name), "{name} is left out: {plan:?}; {}", at());
+                        }
+                    }
+                }
+            }
+            assert!(narrowed > 500, "only {narrowed} cases were narrowed: the cases test little");
+        }
+    }
 }
