@@ -70,6 +70,22 @@ fn checks_fail_on_the_crate_and_not_on_its_absence() {
     assert_eq!(one_unit(&["clippy", "no-such-crate"]).0, Some(125));
 }
 
+/// A feature that doesn't exist is no answer, not a failure: under `git bisect run` a commit from before the feature
+/// is to be skipped (125), and a failing commit (1) would be named as the bad one.
+#[test]
+fn an_unknown_feature_is_no_answer_for_every_command() {
+    for args in [
+        &["feature", "fixture", "nosuch"][..],
+        &["clippy", "fixture", "--", "--features", "nosuch"],
+        &["test", "fixture", "tests::passes", "--", "--features", "nosuch"],
+    ] {
+        let (got, line) = one_unit(args);
+        assert_eq!(got, Some(125), "{args:?}: {line}");
+    }
+    // A feature that is there and breaks the build is still a failure.
+    assert_eq!(one_unit(&["feature", "fixture", "broken"]).0, Some(1));
+}
+
 #[test]
 fn bad_usage_is_not_a_verdict() {
     assert_eq!(one_unit(&["test", "rb::what/ever", "x"]).0, Some(2));

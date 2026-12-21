@@ -41,7 +41,7 @@ use unit::{Extra, Tally, Tests, Unit, Verdict};
     name = "one-unit",
     version,
     about,
-    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test or crate, it \
+    after_help = "Exit codes: 0 passed, 1 failed, 2 bad usage, 125 can't tell (no such test, crate or feature, it \
                   didn't build, `affected` has nothing to vouch for, or `--range` has no answer). \
                   `git bisect run` skips a commit on 125."
 )]
@@ -488,12 +488,37 @@ fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Res
 /// Runs a check that fails by exit code. Only a failure costs the second question: is there such a
 /// crate at all?
 fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
-    if cmd.status().context("start cargo")?.success() {
+    let mut child = cmd.stderr(Stdio::piped()).spawn().context("start cargo")?;
+    // Passed through as it comes, and read for what cargo says of a feature it hasn't got.
+    let mut no_feature = false;
+    let mut err = std::io::stderr().lock();
+    for line in BufReader::new(child.stderr.take().context("cargo's output")?).split(b'\n') {
+        let mut line = line?;
+        no_feature |= unknown_feature(&String::from_utf8_lossy(&line));
+        line.push(b'\n');
+        // Nobody reading it doesn't change the answer, and cargo still has to finish.
+        drop(err.write_all(&line));
+    }
+    if child.wait()?.success() {
         return Ok(Verdict::Passed);
     }
-    Ok(if package_id(package)?.is_some() { Verdict::Failed } else { Verdict::Unknown(NO_CRATE) })
+    Ok(if package_id(package)?.is_none() {
+        Verdict::Unknown(NO_CRATE)
+    } else if no_feature {
+        Verdict::Unknown(NO_FEATURE)
+    } else {
+        Verdict::Failed
+    })
 }
 
+/// Whether a line of cargo's is the refusal of a feature that no package has, such as at a commit from before it was added.
+fn unknown_feature(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("error:")
+        && ["does not contain this feature", "contains these features", "does not have feature"].iter().any(|said| line.contains(said))
+}
+
+const NO_FEATURE: &str = "no such feature";
 const NO_CRATE: &str = "no such crate, or the workspace doesn't load";
 
 /// What cargo calls the package that `-p` names, if there is one.
