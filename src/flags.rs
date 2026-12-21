@@ -50,10 +50,15 @@ impl Asked {
                 "--manifest-path" => asked.manifest_path = Some(value()?),
                 _ if arg.starts_with("--") => {}
                 _ => {
-                    if let Some(package) = arg.strip_prefix("-p").filter(|p| !p.is_empty()) {
+                    // cargo takes `-pNAME` and `-p=NAME`, and the same for `-F`. Any other cluster of short flags (`-vpb`)
+                    // may hide one of them, so it can't be told.
+                    let attached = |short: &str| arg.strip_prefix(short).map(|rest| rest.strip_prefix('=').unwrap_or(rest));
+                    if let Some(package) = attached("-p").filter(|p| !p.is_empty()) {
                         asked.packages.push(package.to_owned());
-                    } else if let Some(features) = arg.strip_prefix("-F").filter(|f| !f.is_empty()) {
+                    } else if let Some(features) = attached("-F").filter(|f| !f.is_empty()) {
                         asked.features.extend(split(features));
+                    } else if arg.starts_with('-') && arg.len() > 2 && (arg.contains('p') || arg.contains('F')) {
+                        return None;
                     }
                 }
             }
@@ -239,6 +244,12 @@ mod tests {
         assert_eq!(asked, want);
         assert_eq!(read(&["clippy", "--all-features", "--profile", "p", "-q"]), Asked::default());
         assert_eq!(Asked::read([OsStr::new("--features")]), None);
+        // `-F=x` and `-p=b` are the feature `x` and the package `b`, as cargo reads them.
+        let eq = read(&["check", "-F=cee", "-p=b"]);
+        assert_eq!((eq.features, eq.packages), (vec!["cee".to_owned()], vec!["b".to_owned()]));
+        // A cluster that may hide `-p` or `-F` can't be told.
+        assert_eq!(Asked::read(["check", "-vpb"].map(OsStr::new)), None);
+        assert_eq!(Asked::read(["check", "-vFx"].map(OsStr::new)), None);
     }
 
     #[test]
