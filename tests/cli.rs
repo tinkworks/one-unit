@@ -1007,6 +1007,320 @@ fn affected_wont_pass_a_deleted_file_that_a_macro_includes_on_another_line() {
     assert!(last(&err).contains("lone"), "{err}");
 }
 
+/// A deletion that breaks `lone` (or `app`), whose own files didn't change: `affected` lints it and fails, or can't tell (125)
+/// when it can't find the caller, never passes.
+fn breaks(ws: &Ws, gone: &str, code: i32) {
+    fs::remove_file(ws.dir.join(gone)).unwrap();
+    let (answer, err) = ws.affected(&["main"]);
+    assert_eq!(answer, Some(code), "{err}");
+    if code == 1 {
+        assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, ") && last(&err).contains("lone"), "{err}");
+    } else {
+        assert!(last(&err).contains(&format!("{gone} is gone")), "{err}");
+    }
+    ws.reset();
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_an_include_under_another_name_reads() {
+    let ws = Ws::new("deleted-alias");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/src/lib.rs", "use std::include_str as inc;\n\npub const T: &str = inc!(concat!(\"../../base/da\", \"ta.txt\"));\n");
+    ws.commit("alias");
+    breaks(&ws, "base/data.txt", 1);
+
+    // Re-exported, and called from a crate that has no include of its own: `base`, which exports it, is linted.
+    ws.write("base/src/lib.rs", "pub use std::include_str as text;\n");
+    ws.write("app/src/lib.rs", "pub const T: &str = base::text!(\"../../lone/data.txt\");\n");
+    ws.write("lone/src/lib.rs", "");
+    ws.write("lone/data.txt", "data\n");
+    ws.commit("re-exported");
+    breaks(&ws, "lone/data.txt", 125);
+
+    // A macro that takes the include as a token.
+    ws.write("lone/src/lib.rs", "macro_rules! call {\n    ($m:ident, $p:literal) => {\n        $m!($p)\n    };\n}\n\npub const T: &str = call!(include_str, \"../../base/data.txt\");\n");
+    ws.write("app/src/lib.rs", "");
+    ws.write("base/src/lib.rs", "");
+    ws.commit("token");
+    breaks(&ws, "base/data.txt", 1);
+
+    // An unrelated file is no 125, beside an include under another name.
+    ws.write("lone/src/lib.rs", "use std::include_str as inc;\n\npub const T: &str = inc!(\"../../base/data.txt\");\n");
+    ws.write("base/notes.txt", "notes\n");
+    ws.commit("notes");
+    fs::remove_file(ws.dir.join("base/notes.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+/// What `lone`'s sources can be so that it builds, and doesn't without `base/data.txt`: `affected` lints it and fails on each.
+fn breaks_each(ws: &Ws, cases: &[(&str, &[(&str, &str)])]) {
+    ws.write("base/data.txt", "data\n");
+    let mut wrong = Vec::new();
+    for (what, files) in cases {
+        for (path, text) in *files {
+            ws.write(path, text);
+        }
+        ws.commit(what);
+        assert!(ws.check_all(), "{what} doesn't build");
+        fs::remove_file(ws.dir.join("base/data.txt")).unwrap();
+        let (code, err) = ws.affected(&["main"]);
+        if code != Some(1) || !last(&err).contains("lone") {
+            wrong.push(format!("{what}: {code:?} {}", last(&err)));
+        }
+        ws.reset();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_when_an_include_is_anywhere_among_a_macros_tokens() {
+    let ws = Ws::new("deleted-token");
+    let call = |takes: &str, calls: &str, tokens: &str| {
+        format!("macro_rules! call {{\n    ({takes}) => {{\n        {calls}\n    }};\n}}\n\npub const T: &str = call!({tokens});\n")
+    };
+    let path = "\"../../base/data.txt\"";
+    let with = |tokens: &str| tokens.replace("PATH", path);
+    let texts = [
+        ("a path", call("$($m:ident)::+ ; $p:expr", "$($m)::+!($p)", &with("std::include_str; PATH"))),
+        ("a path from the root", call("$(::$m:ident)+ ; $p:expr", "$(::$m)+!($p)", &with("::core::include_str; PATH"))),
+        ("an arrow before", call("$p:literal => $m:ident", "$m!($p)", &with("PATH => include_str"))),
+        ("a colon before", call("m: $m:ident, $p:literal", "$m!($p)", &with("m: include_str, PATH"))),
+        ("braces", call("{$m:ident} $p:literal", "$m!($p)", &with("{include_str} PATH"))),
+        ("a blank", call("$m:ident $p:literal", "$m!($p)", &with("include_str PATH"))),
+        ("its bang and a comma", call("$m:ident !, $p:literal", "$m!($p)", &with("include_str!, PATH"))),
+        ("its bang and an arrow", call("$m:ident ! => $p:literal", "$m!($p)", &with("include_str! => PATH"))),
+        ("its bang as a token", call("$m:ident $b:tt $p:literal", "$m $b ($p)", &with("include_str ! PATH"))),
+        ("its bang in brackets", call("[$m:ident !] $p:literal", "$m!($p)", &with("[include_str!] PATH"))),
+        ("a path and its bang", call("$(::$m:ident)+ !, $p:literal", "$(::$m)+!($p)", &with("::std::include_str!, PATH"))),
+        (
+            "an alias and its bang",
+            format!("use std::include_str as inc;\n\n{}", call("$m:ident !, $p:literal", "$m!($p)", &with("inc!, PATH"))),
+        ),
+        ("two colons after", call("$m:ident :: $p:literal", "$m!($p)", &with("include_str :: PATH"))),
+        ("a dot before", call("$p:literal . $m:ident", "$m!($p)", &with("PATH.include_str"))),
+        (
+            "a call by a path that a macro is given",
+            format!(
+                "#[macro_export]\nmacro_rules! run {{\n    ($m:ident, $p:literal) => {{\n        $m!($p)\n    }};\n}}\n\n{}",
+                call("$p:literal, $($m:ident)::+", "$($m)::+!(include_str, $p)", &with("PATH, run"))
+            ),
+        ),
+        ("a bang from the caller", call("$b:tt $p:literal", "include_str $b ($p)", &with("! PATH"))),
+        (
+            "a bound that captures",
+            format!(
+                "pub fn it<T>(t: T) -> impl Sized + use<T> {{\n    t\n}}\n\n{}",
+                call("$m:ident, $p:literal", "$m!($p)", &with("include_str, PATH"))
+            ),
+        ),
+        (
+            "a macro whose name isn't ASCII",
+            call("$m:ident, $p:literal", "$m!($p)", &with("include_str, PATH")).replace("call", "appel\u{e9}"),
+        ),
+    ];
+    let files: Vec<_> = texts.iter().map(|(what, text)| (*what, [("lone/src/lib.rs", text.as_str())])).collect();
+    breaks_each(&ws, &files.iter().map(|(what, files)| (*what, &files[..])).collect::<Vec<_>>());
+}
+
+#[test]
+fn affected_reads_a_whole_include_in_a_macros_body_as_one_outside_it() {
+    let ws = Ws::new("deleted-macro-body");
+    let lib = |body: &str, args: &str| {
+        format!("macro_rules! m {{\n    ($n:literal) => {{\n        ({body}, $n)\n    }};\n}}\n\npub const T: (&str, &str) = m!({args});\n")
+    };
+    let written = lib("include_str!(\"../../base/data.txt\")", "\"notes.txt\"");
+    let suffix = lib("include_str!(concat!(\"../../base/\", $n, \".txt\"))", "\"data\"");
+    let end = lib("include_str!(concat!(\"../../base/\", $n))", "\"data.txt\"");
+    let whole = lib("include_str!($n)", "\"../../base/data.txt\"");
+    let at = |text| [("lone/src/lib.rs", text)];
+    let [written, suffix, end, whole] = [&written, &suffix, &end, &whole].map(String::as_str);
+    breaks_each(
+        &ws,
+        &[
+            ("a path that is written", &at(written)),
+            ("a `$` before the end", &at(suffix)),
+            ("a `$` at the end", &at(end)),
+            ("a `$` alone", &at(whole)),
+        ],
+    );
+
+    // Another file: the first two can't lead to it, the others can.
+    for (text, gone, code) in [
+        (written, "base/notes.txt", 0),
+        (suffix, "base/notes.json", 0),
+        (suffix, "base/notes.txt", 125),
+        (end, "base/notes.json", 125),
+        (whole, "base/notes.json", 125),
+    ] {
+        ws.write("lone/src/lib.rs", text);
+        ws.write("base/notes.txt", "notes\n");
+        ws.write("base/notes.json", "{}\n");
+        ws.write("base/case.txt", &format!("{gone} {text}"));
+        ws.commit("notes");
+        fs::remove_file(ws.dir.join(gone)).unwrap();
+        let (answer, err) = ws.affected(&["main"]);
+        assert_eq!(answer, Some(code), "{gone} {text}\n{err}");
+        ws.reset();
+    }
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_another_file_of_the_crate_reads_by_a_private_name() {
+    let ws = Ws::new("deleted-private-alias");
+    let lib = "use std::include_str as inc;\n\npub mod m;\n\npub const L: &str = inc!(\"lib.rs\");\n";
+    let at = |m| [("lone/src/lib.rs", lib), ("lone/src/m.rs", m)];
+    breaks_each(
+        &ws,
+        &[
+            ("by its path", &at("pub const T: &str = super::inc!(\"../../base/data.txt\");\n")),
+            ("by a glob", &at("use super::*;\n\npub const T: &str = inc!(\"../../base/data.txt\");\n")),
+            // Neither `include` nor the file's name is in `m.rs`.
+            ("with a path in parts", &at("pub const T: &str = super::inc!(concat!(\"../../base/da\", \"ta.txt\"));\n")),
+            ("by a third name", &at("use super::inc as j;\n\npub const T: &str = j!(concat!(\"../../base/da\", \"ta.txt\"));\n")),
+        ],
+    );
+
+    // It is no name of an include in another crate, and another file is no 125.
+    ws.write(
+        "app/src/lib.rs",
+        "macro_rules! inc {\n    ($p:literal) => {\n        $p\n    };\n}\n\npub const T: &str = inc!(\"notes.txt\");\n",
+    );
+    ws.write("base/notes.txt", "notes\n");
+    ws.commit("notes");
+    fs::remove_file(ws.dir.join("base/notes.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_path_to_its_directory_reaches() {
+    let ws = Ws::new("deleted-dir-path");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/src/lib.rs", "#[path = \"../../base/src\"]\nmod x {\n    mod shared;\n}\n");
+    ws.commit("dir");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    // Through `cfg_attr`.
+    ws.write("lone/src/lib.rs", "#[cfg_attr(all(), path = \"../../base/src\")]\nmod x {\n    mod shared;\n}\n");
+    ws.commit("cfg_attr");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_symlink_leads_to() {
+    let ws = Ws::new("deleted-symlink");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/src/lib.rs", "mod shared;\n");
+    std::os::unix::fs::symlink("../../base/src/shared.rs", ws.dir.join("lone/src/shared.rs")).unwrap();
+    ws.commit("link");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    // To its directory, and untracked.
+    ws.write("base/src/common/mod.rs", "pub fn common() {}\n");
+    ws.write("lone/src/lib.rs", "mod common;\n");
+    ws.write("lone/.gitignore", "");
+    ws.commit("dir");
+    std::os::unix::fs::symlink("../../base/src/common", ws.dir.join("lone/src/common")).unwrap();
+    breaks(&ws, "base/src/common/mod.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_manifest_names() {
+    let ws = Ws::new("deleted-manifest-path");
+    ws.write("base/src/tool.rs", "fn main() {}\n");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"../base/src/tool.rs\"\n",
+    );
+    ws.lock();
+    ws.commit("bin");
+    breaks(&ws, "base/src/tool.rs", 1);
+
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"../base/src/shared.rs\"\n",
+    );
+    ws.lock();
+    ws.commit("lib");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_an_ignored_directory_of_another_crate_names() {
+    let ws = Ws::new("deleted-ignored-dir");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    ws.write("lone/.gitignore", "src/generated/\n");
+    ws.write("lone/src/lib.rs", "mod generated;\n");
+    ws.write("lone/src/generated/mod.rs", "#[path = \"../../../base/src/shared.rs\"]\nmod shared;\n");
+    ws.commit("ignored");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_named_in_another_case_where_the_disk_ignores_case() {
+    let ws = Ws::new("deleted-case");
+    ws.write("base/src/shared.rs", "pub fn shared() {}\n");
+    if !ws.dir.join("BASE/src/shared.rs").exists() {
+        return;
+    }
+    ws.write("lone/src/lib.rs", "#[path = \"../../base/src/Shared.rs\"]\nmod shared;\n");
+    ws.commit("case");
+    breaks(&ws, "base/src/shared.rs", 1);
+
+    ws.write("lone/src/lib.rs", "pub const T: &str = include_str!(\"../../base/src/SHARED.rs\");\n");
+    ws.commit("include");
+    breaks(&ws, "base/src/shared.rs", 1);
+}
+
+#[test]
+fn affected_wont_pass_a_deleted_file_that_another_crates_build_script_reads() {
+    let ws = Ws::new("deleted-build-read");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/build.rs", "fn main() {\n    std::fs::read(\"../base/data.txt\").unwrap();\n}\n");
+    ws.commit("build");
+    breaks(&ws, "base/data.txt", 1);
+
+    // Named in parts.
+    ws.write(
+        "lone/build.rs",
+        "use std::path::Path;\n\nfn main() {\n    std::fs::read(Path::new(\"..\").join(\"base\").join(\"data.txt\")).unwrap();\n}\n",
+    );
+    ws.commit("joined");
+    breaks(&ws, "base/data.txt", 1);
+
+    // A `build` key in another table names no build script.
+    let manifest = |build: &str| {
+        format!("[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n{build}\n[package.metadata.x]\nbuild = \"x.rs\"\n")
+    };
+    ws.write("lone/Cargo.toml", &manifest(""));
+    ws.commit("metadata");
+    breaks(&ws, "base/data.txt", 1);
+
+    // One that `[package]` names.
+    ws.write("lone/Cargo.toml", &manifest("build = \"gen.rs\"\n"));
+    fs::rename(ws.dir.join("lone/build.rs"), ws.dir.join("lone/gen.rs")).unwrap();
+    ws.commit("gen");
+    breaks(&ws, "base/data.txt", 1);
+
+    // With comments after the header and the value.
+    let commented = manifest("build = 'gen.rs' # the script\n").replacen("[package]", "[ package ] # the crate", 1);
+    ws.write("lone/Cargo.toml", &commented);
+    ws.commit("comments");
+    breaks(&ws, "base/data.txt", 1);
+
+    // With its key quoted, and without a header.
+    ws.write("lone/Cargo.toml", &manifest("\"build\" = \"gen.rs\"\n"));
+    ws.commit("quoted");
+    breaks(&ws, "base/data.txt", 1);
+    let dotted = "package.name = \"lone\"\npackage.version = \"0.0.0\"\npackage.edition = \"2024\"\npackage.build = \"gen.rs\"\n";
+    ws.write("lone/Cargo.toml", dotted);
+    ws.commit("dotted");
+    breaks(&ws, "base/data.txt", 1);
+}
+
 /// A Rust file named with bytes that aren't UTF-8, tracked and ignored, in a repository where another file is gone: git
 /// prints its path, and that is no "can't tell". Only a file system that takes such a name (not macOS) can hold it.
 #[cfg(unix)]
