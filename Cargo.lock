@@ -173,6 +173,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "signal-hook",
+ "toml",
 ]
 
 [[package]]

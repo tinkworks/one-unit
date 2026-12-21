@@ -182,11 +182,16 @@ pub fn same_lists(old: &str, new: &str, of: &str) -> bool {
 }
 
 /// The paths in `reads` of `[package.metadata.one-unit]` in a package's `Cargo.toml`, as written, and none if there is no
-/// such table. `None` when the list, or anything that could be a part of it, is in a form not read here: another key in the
-/// table, the table written as dotted keys or inline, a string with an escape, an empty path.
+/// such table. `None` when the list, or anything that could hold a part of it, is in a form not read here: a backslash in
+/// any header or key (an escape can spell `one-unit`), the table written as dotted keys or inline, another key in it, a
+/// string with an escape, an empty path. Headers and keys are read part by part, quoted or not, so only a list that is
+/// read in full is ever an answer.
 pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
-    const HEADER: &str = "[package.metadata.one-unit]";
-    let (mut table, mut found, mut value) = (String::new(), None::<Vec<String>>, None::<String>);
+    const OURS: [&str; 3] = ["package", "metadata", "one-unit"];
+    // Whether a key at this path can hold the list, or a part of it, without being the table itself.
+    let holds = |path: &[String]| path.len() < OURS.len() && path.iter().zip(OURS).all(|(part, ours)| part == ours);
+    let inside = |path: &[String]| path.len() >= OURS.len() && path.iter().zip(OURS).all(|(part, ours)| part == ours);
+    let (mut table, mut seen, mut found, mut value) = (Vec::<String>::new(), false, None::<Vec<String>>, None::<String>);
     let mut depth = 0;
     for line in plain_lines(manifest)? {
         let bare = line.trim();
@@ -200,36 +205,98 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
             }
             continue;
         }
-        if !continues && bare.starts_with('[') {
-            bare.clone_into(&mut table);
-            let ours = |t: &str| !t.starts_with("[workspace") && t.contains("metadata") && t.contains("one-unit");
-            if (table == HEADER && found.is_some()) || (table != HEADER && ours(&table)) {
-                return None;
-            }
+        if continues {
             continue;
         }
-        if table == HEADER && !continues {
-            let rest = bare.strip_prefix("reads")?.trim_start().strip_prefix('=')?;
-            if found.is_some() {
-                return None;
-            }
-            if depth == 0 {
-                found = Some(strings(rest)?);
-            } else {
-                value = Some(rest.to_owned());
-            }
-            continue;
-        }
-        // A list below `package.metadata` written in another form, or in a table this can't place.
-        let metadata = !table.starts_with("[workspace") && (table.starts_with("[package.metadata") || bare.contains("metadata"));
-        if metadata && bare.contains("one-unit") {
+        if bare.contains('\\') && (bare.starts_with('[') || key_text(bare)?.contains('\\')) {
             return None;
+        }
+        if let Some(header) = bare.strip_prefix('[') {
+            let (array, header) = header.strip_prefix('[').map_or((false, header), |h| (true, h));
+            let (key, rest) = split_key(header, ']')?;
+            let rest = if array { rest.strip_prefix(']')? } else { rest };
+            if !rest.trim().is_empty() && !rest.trim_start().starts_with('#') {
+                return None;
+            }
+            table = key_parts(key)?;
+            if inside(&table) && (array || table.len() > OURS.len() || seen) {
+                return None;
+            }
+            seen |= inside(&table);
+            continue;
+        }
+        let key = key_parts(key_text(bare)?)?;
+        let path: Vec<String> = table.iter().chain(&key).cloned().collect();
+        if holds(&path) {
+            // `metadata = { ... }` under `[package]`, and the like: an inline table this doesn't read.
+            return None;
+        }
+        if !inside(&path) {
+            continue;
+        }
+        if table.len() != OURS.len() || key != ["reads"] || found.is_some() {
+            return None;
+        }
+        let rest = bare.split_at(key_text(bare)?.len()).1.trim_start().strip_prefix('=')?;
+        if depth == 0 {
+            found = Some(strings(rest)?);
+        } else {
+            value = Some(rest.to_owned());
         }
     }
     if value.is_some() || depth > 0 {
         return None;
     }
     Some(found.unwrap_or_default())
+}
+
+/// The key of a `key = value` line, up to the `=` that isn't in quotes.
+fn key_text(line: &str) -> Option<&str> {
+    split_key(line, '=').map(|(key, _)| key)
+}
+
+/// `text` up to the first `end` outside quotes, and what follows that `end`.
+fn split_key(text: &str, end: char) -> Option<(&str, &str)> {
+    let mut quote = None;
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c == end => return Some((&text[..at], &text[at + c.len_utf8()..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parts of a dotted key: bare, or quoted with no escape. `None` for anything else.
+fn key_parts(key: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for part in split_dots(key)? {
+        let part = part.trim_matches([' ', '\t']);
+        let quoted = |q: char| part.strip_prefix(q).and_then(|p| p.strip_suffix(q)).filter(|p| !p.contains([q, '\\']));
+        let bare = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        parts.push(quoted('"').or_else(|| quoted('\'')).or_else(|| bare(part).then_some(part))?.to_owned());
+    }
+    Some(parts)
+}
+
+/// `key` split at each `.` outside quotes.
+fn split_dots(key: &str) -> Option<Vec<&str>> {
+    let (mut parts, mut from, mut quote) = (Vec::new(), 0, None);
+    for (at, c) in key.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '.') => {
+                parts.push(&key[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&key[from..]);
+    quote.is_none().then_some(parts)
 }
 
 /// A TOML array of plain strings, with comments and line breaks between them.
@@ -541,6 +608,12 @@ log = { path = "log" }
         assert_eq!(list("[workspace.metadata.one-unit]\nignore = [\"x\"]"), Some(vec![]), "the workspace's list");
         assert_eq!(list(&format!("{header}reads = []")), Some(vec![]));
         let two = Some(vec!["../x".to_owned(), "y".to_owned()]);
+        for header in ["[package.'metadata'.\"one-unit\"]\n", "[ package . metadata . 'one-unit' ] # ours\n"] {
+            assert_eq!(list(&format!("{header}\"reads\" = [\"../x\", 'y']")), two, "{header}");
+        }
+        assert_eq!(list("[features]\n\"a\\u0041\" = []"), None, "a backslash in any key");
+        assert_eq!(list("description = \"a\\u0041\""), Some(vec![]), "a backslash in a value elsewhere");
+        assert_eq!(list("[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\""), Some(vec![]));
         for table in ["reads = [\"../x\", 'y']", "reads = [\"../x\", 'y',] # z", "reads=[\n \"../x\",\n # z\n 'y', # w\n]"] {
             assert_eq!(list(&format!("{header}{table}")), two, "{table}");
         }
@@ -557,12 +630,113 @@ log = { path = "log" }
             "[package.metadata]\none-unit.reads = [\"x\"]".to_owned(),
             "[package.metadata]\none-unit = { reads = [\"x\"] }".to_owned(),
             "[package.metadata.one-unit.reads]".to_owned(),
-            "[package.metadata.\"one-unit\"]\nreads = [\"x\"]".to_owned(),
-            "[package.metadata.one-unit] # ours\nreads = [\"x\"]".to_owned(),
             "[package]\nmetadata.one-unit.reads = [\"x\"]".to_owned(),
+            // Escapes that spell `one-unit` or `metadata` (#72).
+            "[package.metadata.\"one\\u002dunit\"]\nreads = [\"x\"]".to_owned(),
+            "[package.\"metad\\u0061ta\".one-unit]\nreads = [\"x\"]".to_owned(),
+            "[package]\nmetadata.\"one\\u002Dunit\".reads = [\"x\"]".to_owned(),
+            "[package.metadata]\n\"\\u006Fne-unit\" = { reads = [\"x\"] }".to_owned(),
+            "[package.\"metad\\u0061ta\"]\n\"one\\u002dunit\".reads = [\"x\"]".to_owned(),
+            "[package.metadata.one-unit]\n\"r\\u0065ads\" = [\"x\"]".to_owned(),
+            // Written as dotted keys, or inline, anywhere that can hold it.
+            "[package]\nmetadata = { one-unit = { reads = [\"x\"] } }".to_owned(),
+            "[package.metadata]\n'one-unit'.\"reads\" = [\"x\"]".to_owned(),
+            "[[package.metadata.one-unit]]\nreads = [\"x\"]".to_owned(),
         ] {
             assert_eq!(list(&table), None, "{table}");
         }
+    }
+
+    /// What TOML means: the manifest doesn't parse (`Err(true)`), `reads` isn't a list of strings (`Err(false)`), or the paths.
+    fn meant(manifest: &str) -> Result<Vec<String>, bool> {
+        let table: toml::Table = manifest.parse().map_err(|_| true)?;
+        let list = table.get("package").and_then(|p| p.get("metadata")).and_then(|m| m.get("one-unit")).and_then(|o| o.get("reads"));
+        let Some(list) = list else { return Ok(Vec::new()) };
+        list.as_array().and_then(|a| a.iter().map(|v| v.as_str().map(str::to_owned)).collect()).ok_or(false)
+    }
+
+    /// One of a few spellings, by a fixed-seed `SplitMix64`.
+    struct Picks(u64);
+
+    impl Picks {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % u64::try_from(n).expect("small")).expect("small")
+        }
+
+        /// A key part: bare, quoted, literal, with blanks around it, or with its first letter as an escape.
+        fn key(&mut self, part: &str) -> String {
+            let escaped = || format!("\"\\u{:04x}{}\"", u32::from(part.as_bytes()[0]), &part[1..]);
+            match self.below(6) {
+                0 => format!("\"{part}\""),
+                1 => format!("'{part}'"),
+                2 => format!(" {part} "),
+                3 => escaped(),
+                _ => part.to_owned(),
+            }
+        }
+
+        fn dotted(&mut self, parts: &[&str]) -> String {
+            parts.iter().map(|p| self.key(p)).collect::<Vec<_>>().join(".")
+        }
+
+        /// The array, on one line or several, with comments and a trailing comma, strings basic or literal.
+        fn array(&mut self, paths: &[&str]) -> String {
+            let strings: Vec<String> = paths
+                .iter()
+                .map(|p| match self.below(4) {
+                    0 => format!("'{p}'"),
+                    1 => format!("\"{}\"", p.replace('a', "\\u0061")),
+                    _ => format!("\"{p}\""),
+                })
+                .collect();
+            match self.below(3) {
+                0 => format!("[{}]", strings.join(", ")),
+                1 => format!("[{},]", strings.join(",")),
+                _ => format!(
+                    "[\n # what the tests open\n{}\n] # end",
+                    strings.iter().map(|s| format!("  {s}, # one")).collect::<Vec<_>>().join("\n")
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn reads_agrees_with_toml_or_cant_tell() {
+        let mut picks = Picks(72);
+        let pool = ["../x", "data", "../../a/b.txt", "tests/cases/"];
+        let (mut agreed, mut lists) = (0, 0);
+        for _ in 0..5000 {
+            let paths: Vec<&str> = (0..picks.below(4)).map(|_| pool[picks.below(pool.len())]).collect();
+            let array = picks.array(&paths);
+            let reads = picks.key("reads");
+            let list = match picks.below(8) {
+                0 => format!("[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"])),
+                1 => format!("[{}]\n{} = {array}", picks.dotted(&["package", "metadata"]), picks.dotted(&["one-unit", "reads"])),
+                2 => format!("[package]\nname = \"a\"\n{} = {array}", picks.dotted(&["metadata", "one-unit", "reads"])),
+                3 => format!("[{}]\n{} = {{ {reads} = {array} }}", picks.dotted(&["package", "metadata"]), picks.key("one-unit")),
+                4 => format!("[package]\n{} = {{ one-unit = {{ {reads} = {array} }} }}", picks.key("metadata")),
+                5 => {
+                    format!("[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"]).replace("one-unit", "one-units"))
+                }
+                6 => format!("[workspace.metadata.one-unit]\nignore = {array}\n[dependencies]\n{} = \"0.3\"", picks.key("one-unit")),
+                _ => String::new(),
+            };
+            let head = if picks.below(2) == 0 { "[package]\nname = \"a\"\nversion = \"0.1.0\"\n# a comment\n" } else { "" };
+            let manifest = format!("{head}{list}\n\n[lints]\nworkspace = true\n");
+            let meant = match meant(&manifest) {
+                Err(true) => continue,
+                other => other.ok(),
+            };
+            let read = super::reads(&manifest);
+            assert!(read.is_none() || read == meant, "{manifest}\nreads {read:?}, TOML means {meant:?}");
+            agreed += usize::from(read.is_some());
+            lists += usize::from(read.as_ref().is_some_and(|r| !r.is_empty()));
+        }
+        assert!(agreed > 1000 && lists > 100, "only {agreed} answers, {lists} with paths: the cases test little");
     }
 
     #[test]
