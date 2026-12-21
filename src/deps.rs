@@ -184,7 +184,9 @@ pub fn same_lists(old: &str, new: &str, of: &str) -> bool {
 /// The paths in `reads` of `[package.metadata.one-unit]` in a package's `Cargo.toml`, as written, and none if there is no
 /// such table. `None` when the list, or anything that could hold a part of it, is in a form not read here: a backslash in
 /// any header or key (an escape can spell `one-unit`), the table written as dotted keys or inline, another key in it, a
-/// string with an escape, an empty path. Headers and keys are read part by part, quoted or not, so only a list that is
+/// string with an escape, an empty path, a `[project]` (cargo reads it as `[package]` before edition 2024), a manifest TOML
+/// rejects for a table or key defined twice or for other whitespace than a space or tab. Not checked, and so not `None`: a value TOML
+/// rejects in a key outside the list (`x = [,]`, a bad escape, a date that isn't one); `affected` can't tell there either. Headers and keys are read part by part, quoted or not, so only a list that is
 /// read in full is ever an answer.
 pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
     const OURS: [&str; 3] = ["package", "metadata", "one-unit"];
@@ -193,6 +195,11 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
     let inside = |path: &[String]| path.len() >= OURS.len() && path.iter().zip(OURS).all(|(part, ours)| part == ours);
     let (mut table, mut seen, mut found, mut value) = (Vec::<String>::new(), false, None::<Vec<String>>, None::<String>);
     let mut depth = 0;
+    // No whitespace but a space, a tab and a line feed: TOML rejects the rest, where `trim` accepts it.
+    if manifest.chars().any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n')) {
+        return None;
+    }
+    let mut seen_paths = Seen::default();
     for line in plain_lines(manifest)? {
         let bare = line.trim();
         let continues = depth > 0;
@@ -219,6 +226,9 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
                 return None;
             }
             table = key_parts(key)?;
+            if table.first().is_some_and(|first| first == "project") || !seen_paths.header(&table, array) {
+                return None;
+            }
             if inside(&table) && (array || table.len() > OURS.len() || seen) {
                 return None;
             }
@@ -227,6 +237,9 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
         }
         let key = key_parts(key_text(bare)?)?;
         let path: Vec<String> = table.iter().chain(&key).cloned().collect();
+        if path.first().is_some_and(|first| first == "project") || !seen_paths.key(&table, path.clone()) {
+            return None;
+        }
         if holds(&path) {
             // `metadata = { ... }` under `[package]`, and the like: an inline table this doesn't read.
             return None;
@@ -248,6 +261,54 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(found.unwrap_or_default())
+}
+
+/// The headers and keys seen so far, to give up on what TOML rejects: a table or key defined twice, or a key that is also a table.
+#[derive(Default)]
+struct Seen {
+    headers: Vec<(Vec<String>, bool)>,
+    keys: Vec<Vec<String>>,
+    dotted: Vec<Vec<String>>,
+}
+
+impl Seen {
+    /// Whether this header is allowed; an array of tables starts its elements afresh.
+    fn header(&mut self, path: &[String], array: bool) -> bool {
+        let clash = self.keys.iter().any(|k| path.starts_with(k))
+            || self.dotted.iter().any(|d| path.starts_with(d))
+            || self.headers.iter().any(|(h, was_array)| h == path && !(array && *was_array));
+        if clash {
+            return false;
+        }
+        if array {
+            self.headers.retain(|(h, _)| !(h.len() > path.len() && h.starts_with(path)));
+            self.keys.retain(|k| !k.starts_with(path));
+            self.dotted.retain(|d| !d.starts_with(path));
+        }
+        if !self.headers.iter().any(|(h, _)| h == path) {
+            self.headers.push((path.to_vec(), array));
+        }
+        true
+    }
+
+    /// Whether this key, at `path` in `table`, is allowed.
+    fn key(&mut self, table: &[String], path: Vec<String>) -> bool {
+        let related = |a: &[String], b: &[String]| a.starts_with(b) || b.starts_with(a);
+        if self.keys.iter().any(|k| related(k, &path)) || self.headers.iter().any(|(h, _)| h.starts_with(&path)) {
+            return false;
+        }
+        for end in table.len().saturating_add(1)..path.len() {
+            let implied = &path[..end];
+            if self.headers.iter().any(|(h, _)| h == implied) {
+                return false;
+            }
+            if !self.dotted.iter().any(|d| d == implied) {
+                self.dotted.push(implied.to_vec());
+            }
+        }
+        self.keys.push(path);
+        true
+    }
 }
 
 /// The key of a `key = value` line, up to the `=` that isn't in quotes.
@@ -647,6 +708,51 @@ log = { path = "log" }
         }
     }
 
+    #[test]
+    fn a_project_table_is_read_by_cargo_as_a_package_before_edition_2024() {
+        for manifest in [
+            "[project]\nname = \"a\"\n[project.metadata.one-unit]\nreads = [\"../x\"]\n",
+            "[package]\nname = \"a\"\n[project.metadata.one-unit]\nreads = [\"../x\"]\n",
+            "[\"project\".metadata.one-unit]\nreads = [\"../x\"]\n",
+            "[ 'project' . metadata . one-unit ]\nreads = [\"../x\"]\n",
+            "project.metadata.one-unit.reads = [\"../x\"]\n",
+            "project = { metadata = { one-unit = { reads = [\"../x\"] } } }\n",
+            "[project]\nmetadata.one-unit.reads = [\"../x\"]\n",
+            "[project]\nname = \"a\"\n",
+        ] {
+            assert_eq!(reads(manifest), None, "{manifest}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_toml_rejects_gives_none() {
+        for manifest in [
+            "[package]\nname = \"a\"\n[package]\nname = \"b\"\n",
+            "[package]\nname = \"a\"\nname = \"b\"\n",
+            "[dependencies]\n[dependencies]\n",
+            "[package]\nname = \"a\"\n\u{a0}[dependencies]\n",
+            "\u{a0}# a comment\n[package]\n",
+            "[dependencies]\nx = 1\n[dependencies.x]\n",
+            "a = 1\n[a]\n",
+            "a = 1\n[a.b]\n",
+            "a.b = 1\na = 2\n",
+            "[a]\nb.c = 1\n[a.b]\n",
+            "[a.b]\n[a]\nb = 1\n",
+            "[[a]]\n[a]\n",
+            "[a]\n[[a]]\n",
+            "[package.metadata.one-unit]\nreads = []\nreads = []\n",
+        ] {
+            assert!(toml::from_str::<toml::Table>(manifest).is_err(), "toml takes {manifest}");
+            assert_eq!(reads(manifest), None, "{manifest}");
+        }
+        for manifest in
+            ["[[bin]]\nname = \"a\"\n[[bin]]\nname = \"b\"\n", "[[a]]\nx = 1\n[a.b]\n[[a]]\nx = 2\n[a.b]\n", "[a.b]\n[a]\nc = 1\n"]
+        {
+            assert!(toml::from_str::<toml::Table>(manifest).is_ok(), "toml rejects {manifest}");
+            assert_eq!(reads(manifest), Some(vec![]), "{manifest}");
+        }
+    }
+
     /// What TOML means: the manifest doesn't parse (`Err(true)`), `reads` isn't a list of strings (`Err(false)`), or the paths.
     fn meant(manifest: &str) -> Result<Vec<String>, bool> {
         let table: toml::Table = manifest.parse().map_err(|_| true)?;
@@ -693,7 +799,7 @@ log = { path = "log" }
                     _ => format!("\"{p}\""),
                 })
                 .collect();
-            match self.below(3) {
+            match if strings.is_empty() { 0 } else { self.below(3) } {
                 0 => format!("[{}]", strings.join(", ")),
                 1 => format!("[{},]", strings.join(",")),
                 _ => format!(
@@ -708,12 +814,12 @@ log = { path = "log" }
     fn reads_agrees_with_toml_or_cant_tell() {
         let mut picks = Picks(72);
         let pool = ["../x", "data", "../../a/b.txt", "tests/cases/"];
-        let (mut agreed, mut lists) = (0, 0);
+        let (mut agreed, mut lists, mut rejected) = (0, 0, 0);
         for _ in 0..5000 {
             let paths: Vec<&str> = (0..picks.below(4)).map(|_| pool[picks.below(pool.len())]).collect();
             let array = picks.array(&paths);
             let reads = picks.key("reads");
-            let list = match picks.below(8) {
+            let list = match picks.below(16) {
                 0 => format!("[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"])),
                 1 => format!("[{}]\n{} = {array}", picks.dotted(&["package", "metadata"]), picks.dotted(&["one-unit", "reads"])),
                 2 => format!("[package]\nname = \"a\"\n{} = {array}", picks.dotted(&["metadata", "one-unit", "reads"])),
@@ -723,12 +829,26 @@ log = { path = "log" }
                     format!("[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"]).replace("one-unit", "one-units"))
                 }
                 6 => format!("[workspace.metadata.one-unit]\nignore = {array}\n[dependencies]\n{} = \"0.3\"", picks.key("one-unit")),
+                7 => format!("[{}]\n{reads} = {array}", picks.dotted(&["project", "metadata", "one-unit"])),
+                8 => format!("{} = {array}", picks.dotted(&["project", "metadata", "one-unit", "reads"])),
+                9 => format!("[package]\n[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"])),
+                10 => format!("[dependencies]\n[dependencies]\n{} = {array}", picks.dotted(&["package", "metadata", "one-unit", "reads"])),
+                11 => format!("[{}]\n{reads} = {array}\n{reads} = []", picks.dotted(&["package", "metadata", "one-unit"])),
+                12 => format!("\u{a0}[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"])),
+                13 => {
+                    format!("[{}]\n{reads} = {array}\n[package.metadata]\none-unit = 1", picks.dotted(&["package", "metadata", "one-unit"]))
+                }
+                14 => format!("[[{}]]\n{reads} = {array}\n[[bin]]\n[[bin]]", picks.dotted(&["package", "metadata", "one-unit"])),
                 _ => String::new(),
             };
             let head = if picks.below(2) == 0 { "[package]\nname = \"a\"\nversion = \"0.1.0\"\n# a comment\n" } else { "" };
             let manifest = format!("{head}{list}\n\n[lints]\nworkspace = true\n");
             let meant = match meant(&manifest) {
-                Err(true) => continue,
+                Err(true) => {
+                    assert_eq!(super::reads(&manifest), None, "TOML rejects it:\n{manifest}");
+                    rejected += 1;
+                    continue;
+                }
                 other => other.ok(),
             };
             let read = super::reads(&manifest);
@@ -737,6 +857,7 @@ log = { path = "log" }
             lists += usize::from(read.as_ref().is_some_and(|r| !r.is_empty()));
         }
         assert!(agreed > 1000 && lists > 100, "only {agreed} answers, {lists} with paths: the cases test little");
+        assert!(rejected > 100, "only {rejected} manifests TOML rejects");
     }
 
     #[test]
