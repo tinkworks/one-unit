@@ -3,6 +3,7 @@
 mod affected;
 mod check;
 mod depinfo;
+mod flags;
 mod leak;
 mod list;
 mod prepush;
@@ -486,36 +487,36 @@ fn walk(what: &str, command: impl Fn() -> Command, range: &Range) -> anyhow::Res
 }
 
 /// Runs a check that fails by exit code. Only a failure costs the second question: is there such a
-/// crate at all?
+/// crate at all? A feature that cargo will refuse is told before it runs.
 fn check(mut cmd: Command, package: &str) -> anyhow::Result<Verdict> {
-    let mut child = cmd.stderr(Stdio::piped()).spawn().context("start cargo")?;
-    // Passed through as it comes, and read for what cargo says of a feature it hasn't got.
-    let mut no_feature = false;
-    let mut err = std::io::stderr().lock();
-    for line in BufReader::new(child.stderr.take().context("cargo's output")?).split(b'\n') {
-        let mut line = line?;
-        no_feature |= unknown_feature(&String::from_utf8_lossy(&line));
-        line.push(b'\n');
-        // Nobody reading it doesn't change the answer, and cargo still has to finish.
-        drop(err.write_all(&line));
+    if let Some(feature) = unknown_feature(&cmd) {
+        say(&format!("no package that cargo would give the feature `{feature}` has it"));
+        return Ok(Verdict::Unknown(NO_FEATURE));
     }
-    if child.wait()?.success() {
+    if cmd.status().context("start cargo")?.success() {
         return Ok(Verdict::Passed);
     }
-    Ok(if package_id(package)?.is_none() {
-        Verdict::Unknown(NO_CRATE)
-    } else if no_feature {
-        Verdict::Unknown(NO_FEATURE)
-    } else {
-        Verdict::Failed
-    })
+    Ok(if package_id(package)?.is_some() { Verdict::Failed } else { Verdict::Unknown(NO_CRATE) })
 }
 
-/// Whether a line of cargo's is the refusal of a feature that no package has, such as at a commit from before it was added.
-fn unknown_feature(line: &str) -> bool {
-    let line = line.trim_start();
-    line.starts_with("error:")
-        && ["does not contain this feature", "contains these features", "does not have feature"].iter().any(|said| line.contains(said))
+/// A feature that `cmd` asks for and that no package it selects has, such as at a commit from before the feature was added,
+/// from the manifests and not from what cargo prints (`flags`). None when each one is there, or that can't be told.
+fn unknown_feature(cmd: &Command) -> Option<String> {
+    let asked = flags::Asked::read(cmd.get_args())?;
+    if asked.features.is_empty() {
+        return None;
+    }
+    let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok()?;
+    let manifest = asked.manifest_path.as_deref().map(|path| cwd.join(path));
+    let current = manifest.as_deref().and_then(|m| m.parent()).unwrap_or(&cwd).to_owned();
+    let metadata = |deps: bool| {
+        let mut meta = cargo();
+        meta.args(["metadata", "--format-version", "1"]).args((!deps).then_some("--no-deps"));
+        meta.args(asked.manifest_path.iter().flat_map(|path| ["--manifest-path", path.as_str()]));
+        let out = meta.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        out.status.success().then(|| serde_json::from_slice(&out.stdout).ok()).flatten()
+    };
+    flags::missing(&asked, &metadata(false)?, &current, || metadata(true))
 }
 
 const NO_FEATURE: &str = "no such feature";

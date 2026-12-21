@@ -395,6 +395,12 @@ run in an empty target directory took 3.3 s, and 0.7 s after a `cargo doc`, beca
 | 2 | Bad usage, such as a line on stdin that isn't `unit name`, or a test's name after a second `--` |
 | 125 | Can't tell: no such test, crate or feature (so `git bisect run` skips a commit from before the feature), the test is ignored, it didn't build, the test harness left no summary of its own, or stdin names no test or can't be read |
 
+For `feature`, `clippy` and `doc`, a feature is "no such feature" when no package that cargo would give it to has it: not
+one of the `-p` packages (and `--workspace`), nor, for `pkg/feature`, the member or dependency `pkg`; and a `dep:` one, which cargo takes only in a manifest. That is read from the
+manifests (`cargo metadata`) before cargo runs, never from what cargo prints, so a crate whose own `compile_error!` speaks of a
+missing feature still fails (1). When it can't be told from the manifests, such as for a `-p` pattern, cargo runs, and a refusal
+of its own is 1. `test` doesn't build then, which is 125 too.
+
 With `--range`, 0 is a pass at the bad commit with no failure before it, and 1 is a commit that fails after the good
 one. 125 is a good commit that already fails, no answer at the bad one and no failure before it, an unknown
 commit, two ends that are the same, a good one that isn't a first-parent ancestor of the bad one, another run using the

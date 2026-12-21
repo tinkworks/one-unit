@@ -15,6 +15,8 @@ Runs one test, or lints one crate, and says whether it passed.
   manifests and a token scan of their sources (`Source`, kept by the caller). No I/O.
 - `src/reach.rs`: which crates a change reaches, from `Cargo.lock`, where each package by path is and, for
   `reach_reading`, its manifest's `reads`. No I/O.
+- `src/flags.rs`: the packages and features that cargo's arguments ask for, and whether the manifests have those
+  features (`cargo metadata`). No I/O.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.
 - `src/rustdoc.rs`: `rustdoc`: cargo's `RUSTDOC` is this binary, which lints each crate with no output and both lint sets,
   and records the crates that passed. Run by `one-unit rustdoc`; `main` acts as rustdoc first when `ONE_UNIT_RUSTDOC_WRAPPER` is set.
