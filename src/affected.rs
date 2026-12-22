@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::readers::Readers;
 use one_unit::deps::{self, Features, Locked};
 
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
@@ -130,6 +131,29 @@ impl Plan {
         self.dependents = dependents.into_iter().collect();
     }
 
+    /// Counts the members that read a changed file of another crate as changed: clippy and their tests, and clippy for who uses
+    /// them. The ones that only may read one are built, and what rustc read says whether they did.
+    pub(crate) fn add_readers(&mut self, nodes: &[Node], readers: &Readers) {
+        let sure: BTreeSet<usize> = readers.sure.keys().copied().collect();
+        self.changed.extend(members(nodes, sure.clone()));
+        self.changed.sort();
+        self.changed.dedup();
+        // Nothing runs the tests of one that is no member.
+        let others = readers.sure.iter().filter(|(i, _)| !nodes[**i].member).flat_map(|(_, files)| files);
+        self.path_crates.extend(others.cloned());
+        self.path_crates.sort();
+        self.path_crates.dedup();
+        self.add_builds(nodes, &(&users_of(nodes, &sure) | &readers.may));
+    }
+
+    /// Builds these too, with clippy.
+    pub(crate) fn add_builds(&mut self, nodes: &[Node], more: &BTreeSet<usize>) {
+        self.dependents.extend(members(nodes, more.clone()));
+        self.dependents.sort();
+        self.dependents.dedup();
+        self.dependents.retain(|k| !self.changed.contains(k));
+    }
+
     /// What a passing run still doesn't vouch for.
     pub(crate) fn unchecked(&self) -> Vec<&Path> {
         let mut files: BTreeSet<&Path> = self.path_crates.iter().chain(&self.unloaded).chain(&self.outside).map(PathBuf::as_path).collect();
@@ -208,7 +232,7 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
 }
 
 /// Users of these packages, and of those. A dev edge adds the user but is not followed.
-fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+pub(crate) fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
     let mut users = vec![Vec::new(); nodes.len()];
     for (user, node) in nodes.iter().enumerate() {
         for dep in &node.deps {
@@ -246,7 +270,7 @@ pub(crate) fn who_uses(nodes: &[Node], packages: &BTreeSet<usize>) -> BTreeSet<K
 }
 
 /// The package whose directory is the deepest one containing `path`.
-fn owner(nodes: &[Node], path: &Path) -> Option<usize> {
+pub(crate) fn owner(nodes: &[Node], path: &Path) -> Option<usize> {
     (0..nodes.len())
         .filter(|&i| nodes[i].dir.as_ref().is_some_and(|d| path.starts_with(d)))
         .max_by_key(|&i| nodes[i].dir.as_ref().map_or(0, |d| d.components().count()))
@@ -818,5 +842,101 @@ mod tests {
             }
             assert!(narrowed > 500, "only {narrowed} cases were narrowed: the cases test little");
         }
+    }
+
+    /// On generated workspaces, `one_unit::reach` with the manifests names every crate that the plan names, or all of them. The
+    /// plan before who reads a file from its sources is added, which `reach` can't know.
+    #[test]
+    fn reach_with_the_reads_is_never_narrower_than_the_plan() {
+        use one_unit::reach::{Manifest, Package, Reach, reach_reading};
+        // Numerical Recipes' generator: the same workspaces in each run.
+        let mut state = 71u32;
+        let mut pick = |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % n
+        };
+        let (mut narrowed, mut by_reads) = (0, 0);
+        for case in 0..3000 {
+            let count = 2 + pick(5);
+            // Some are inside the one before.
+            let mut dirs: Vec<String> = Vec::new();
+            for i in 0..count {
+                let nested = i > 0 && pick(4) == 0;
+                dirs.push(if nested { format!("{}/p{i}", dirs[i - 1]) } else { format!("crates/p{i}") });
+            }
+            let mut deps: Vec<Vec<(usize, bool)>> = vec![Vec::new(); count];
+            for (i, uses) in deps.iter_mut().enumerate() {
+                for to in 0..i {
+                    if pick(4) == 0 {
+                        uses.push((to, pick(3) == 0));
+                    }
+                }
+            }
+            let files = ["src/lib.rs", "cases/one.json", "cases/deep/two.json", "clippy.toml"];
+            let mut some = |dirs: &[String]| match pick(8) {
+                0 => "contract/a.json".to_owned(),
+                1 => "docs/a.md".to_owned(),
+                _ => format!("{}/{}", dirs[pick(dirs.len())], files[pick(files.len())]),
+            };
+            let mut reads: Vec<(usize, String)> = Vec::new();
+            for i in (0..count).filter(|i| (case + i) % 3 == 0) {
+                let file = some(&dirs);
+                // The file, or a directory above it.
+                let path = if case % 2 == 0 { file } else { file.rsplit_once('/').unwrap().0.to_owned() };
+                reads.push((i, path));
+            }
+            let changed: Vec<String> = (0..=case % 3).map(|_| some(&dirs)).collect();
+
+            let nodes: Vec<Node> = (0..count)
+                .map(|i| Node {
+                    krate: Krate { name: format!("p{i}"), id: format!("p{i}@0") },
+                    version: "0.0.0".into(),
+                    source: None,
+                    dir: Some(Path::new("/w").join(&dirs[i])),
+                    member: true,
+                    deps: deps[i].iter().map(|&(to, dev)| Dep { to, dev }).collect(),
+                    lists: Vec::new(),
+                })
+                .collect();
+            let abs = |f: &String| Path::new("/w").join(f);
+            let lists = Lists {
+                reads: reads.iter().map(|(by, path)| Read { path: abs(path), by: *by, edited: false }).collect(),
+                ..Lists::default()
+            };
+            let manifests: Vec<PathBuf> = dirs.iter().map(abs).collect();
+            let plan = |lists| {
+                plan(Path::new("/w"), &nodes, &changed.iter().map(abs).collect::<Vec<_>>(), &Narrowed::default(), &manifests, lists)
+            };
+            let answer = plan(&lists);
+
+            let mut lock = "version = 4\n".to_owned();
+            for (i, uses) in deps.iter().enumerate() {
+                let uses: Vec<String> = uses.iter().map(|(to, _)| format!(" \"p{to}\",\n")).collect();
+                lock += &format!("\n[[package]]\nname = \"p{i}\"\nversion = \"0.0.0\"\ndependencies = [\n{}]\n", uses.concat());
+            }
+            let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+            let texts: Vec<String> = (0..count)
+                .map(|i| {
+                    let up = "../".repeat(dirs[i].split('/').count());
+                    let list: Vec<String> = reads.iter().filter(|(by, _)| *by == i).map(|(_, path)| format!("\"{up}{path}\"")).collect();
+                    format!("[package]\nname = \"p{i}\"\n\n[package.metadata.one-unit]\nreads = [{}]\n", list.join(", "))
+                })
+                .collect();
+            let packages: Vec<Package<'_>> = (0..count).map(|i| Package { name: &names[i], dir: &dirs[i] }).collect();
+            let texts: Vec<Manifest<'_>> = (0..count).map(|i| Manifest { name: &names[i], text: &texts[i] }).collect();
+            let files: Vec<&str> = changed.iter().map(String::as_str).collect();
+            match reach_reading(&lock, None, &packages, &texts, &files) {
+                Reach::Everything(why) => assert!(!why.contains("can't be") && !why.starts_with("no "), "{why}"),
+                Reach::Crates { changed: found, dependents } => {
+                    narrowed += 1;
+                    let missing: Vec<&str> = strs(&answer.changed).into_iter().filter(|k| !found.iter().any(|f| f == k)).collect();
+                    assert!(missing.is_empty(), "changed {missing:?}: {files:?} {dirs:?} {reads:?}");
+                    let either = |k: &&str| found.iter().chain(&dependents).any(|f| f == k);
+                    assert!(strs(&answer.dependents).iter().all(either), "{:?}: {files:?} {dirs:?} {deps:?}", answer.dependents);
+                    by_reads += usize::from(plan(&Lists::default()).changed != answer.changed);
+                }
+            }
+        }
+        assert!(narrowed > 500 && by_reads > 100, "the workspaces show something: {narrowed}, {by_reads}");
     }
 }

@@ -1029,13 +1029,17 @@ fn affected_wont_pass_a_deleted_file_that_an_include_under_another_name_reads() 
     ws.commit("alias");
     breaks(&ws, "base/data.txt", 1);
 
-    // Re-exported, and called from a crate that has no include of its own: `base`, which exports it, is linted.
+    // Re-exported, and called from a crate that has no include of its own: `app`, whose string leads there, is linted.
     ws.write("base/src/lib.rs", "pub use std::include_str as text;\n");
     ws.write("app/src/lib.rs", "pub const T: &str = base::text!(\"../../lone/data.txt\");\n");
     ws.write("lone/src/lib.rs", "");
     ws.write("lone/data.txt", "data\n");
     ws.commit("re-exported");
-    breaks(&ws, "lone/data.txt", 125);
+    fs::remove_file(ws.dir.join("lone/data.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone, app, base ("), "{err}");
+    ws.reset();
 
     // A macro that takes the include as a token.
     ws.write("lone/src/lib.rs", "macro_rules! call {\n    ($m:ident, $p:literal) => {\n        $m!($p)\n    };\n}\n\npub const T: &str = call!(include_str, \"../../base/data.txt\");\n");
@@ -1224,6 +1228,305 @@ fn affected_wont_pass_a_deleted_file_that_a_symlink_leads_to() {
     ws.commit("dir");
     std::os::unix::fs::symlink("../../base/src/common", ws.dir.join("lone/src/common")).unwrap();
     breaks(&ws, "base/src/common/mod.rs", 1);
+}
+
+/// The ways a crate can take a file of another: the source of the crate `$me` that takes it from `$it`, and what its manifest
+/// adds. Every crate has a `data.txt`, `src/m.rs`, `src/sub/mod.rs`, `src/part.rs`, `src/part.inc` and `src/tool.rs`.
+const TAKES: [(&str, &str, &str); 19] = [
+    ("nothing", "", ""),
+    ("include_str", "pub const T: &str = include_str!(\"../../$it/data.txt\");\n", ""),
+    ("include", "pub mod part {\n    include!(\"../../$it/src/part.rs\");\n}\n", ""),
+    ("include of another extension", "pub mod part {\n    include!(\"../../$it/src/part.inc\");\n}\n", ""),
+    ("path", "#[path = \"../../$it/src/m.rs\"]\npub mod other;\n", ""),
+    ("path to a directory", "#[path = \"../../$it/src\"]\npub mod other {\n    pub mod sub;\n}\n", ""),
+    ("symlink", "pub mod linked;\n", ""),
+    ("symlink to a directory", "pub mod linked_dir;\n", ""),
+    ("a file through a symlink of a third", "#[path = \"../../t-symlink/src/linked.rs\"]\npub mod third;\n", ""),
+    ("bin path", "", "\n[[bin]]\nname = \"$me-tool\"\npath = \"../$it/src/tool.rs\"\n"),
+    ("alias", "use std::include_str as inc;\n\npub const T: &str = inc!(\"../../$it/data.txt\");\n", ""),
+    ("alias of another file", "mod names {\n    pub(crate) use std::include_str as inc;\n}\npub mod user;\n", ""),
+    (
+        "macro",
+        "macro_rules! text {\n    ($p:literal) => {\n        include_str!($p)\n    };\n}\npub const T: &str = text!(\"../../$it/data.txt\");\n",
+        "",
+    ),
+    (
+        "macro with pieces",
+        "macro_rules! text {\n    ($n:ident) => {\n        include_str!(concat!(\"../../$it/\", stringify!($n), \".txt\"))\n    };\n}\npub const T: &str = text!(data);\n",
+        "",
+    ),
+    (
+        "macro for the path",
+        "macro_rules! at {\n    () => {\n        \"../../$it/data.txt\"\n    };\n}\npub const T: &str = include_str!(at!());\n",
+        "",
+    ),
+    ("manifest dir", "pub const T: &[u8] = include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../$it/\", \"data.txt\"));\n", ""),
+    ("escape", "pub const T: &str = include_str!(\"../../$it/\\x64ata.t\\u{78}t\");\n", ""),
+    (
+        "only a test",
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn reads() {\n        assert!(!include_str!(\"../../$it/data.txt\").is_empty());\n    }\n}\n",
+        "",
+    ),
+    ("build script", "", ""),
+];
+
+/// A workspace with a crate for each of [`TAKES`], each taking a file of one that `pick` chooses.
+#[cfg(unix)]
+fn taking(name: &str, pick: &mut impl FnMut(usize) -> usize) -> (Ws, Vec<String>) {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new(name);
+    let names: Vec<String> = TAKES.iter().map(|(kind, ..)| format!("t-{}", kind.replace([' ', '.'], "-"))).collect();
+    let members: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    ws.write("Cargo.toml", &format!("[workspace]\nmembers = [{}]\nresolver = \"3\"\n", members.join(", ")));
+    for old in ["base", "app", "lone"] {
+        fs::remove_dir_all(ws.dir.join(old)).unwrap();
+    }
+    for (i, (_, source, more)) in TAKES.iter().enumerate() {
+        let me = &names[i];
+        let it = &names[(i + 1 + pick(names.len() - 1)) % names.len()];
+        let fill = |text: &str| text.replace("$me", me).replace("$it", it);
+        // Some use another crate: never one after it, as that would be a circle.
+        let uses = if i > 0 && pick(3) == 0 { &names[pick(i)] } else { "" };
+        let uses = if uses.is_empty() { String::new() } else { format!("{uses} = {{ path = \"../{uses}\" }}\n") };
+        let head = "version = \"0.0.0\"\nedition = \"2024\"\n";
+        ws.write(&format!("{me}/Cargo.toml"), &format!("[package]\nname = \"{me}\"\n{head}\n[dependencies]\n{uses}{}", fill(more)));
+        ws.write(&format!("{me}/src/lib.rs"), &format!("pub mod m;\npub mod sub;\n{}", fill(source)));
+        // Read from where the module is found: a crate that takes `m.rs` with a symlink reads its own `data.txt`.
+        ws.write(&format!("{me}/src/m.rs"), "pub const M: &str = include_str!(\"../data.txt\");\n");
+        ws.write(&format!("{me}/src/sub/mod.rs"), "pub mod deep;\n");
+        ws.write(&format!("{me}/src/sub/deep.rs"), "pub fn deep() {}\n");
+        ws.write(&format!("{me}/src/part.rs"), "pub const P: &str = include_str!(\"part.txt\");\n");
+        ws.write(&format!("{me}/src/part.inc"), "pub const P: &str = include_str!(\"part.txt\");\n");
+        ws.write(&format!("{me}/src/part.txt"), "part\n");
+        ws.write(&format!("{me}/src/tool.rs"), "mod below;\n\nfn main() {\n    below::run();\n}\n");
+        ws.write(&format!("{me}/src/below.rs"), "pub fn run() {}\n");
+        ws.write(&format!("{me}/data.txt"), "data\n");
+        match me.as_str() {
+            "t-symlink" => symlink(format!("../../{it}/src/m.rs"), ws.dir.join("t-symlink/src/linked.rs")).unwrap(),
+            "t-symlink-to-a-directory" => symlink(format!("../../{it}/src/sub"), ws.dir.join(me).join("src/linked_dir")).unwrap(),
+            "t-alias-of-another-file" => {
+                ws.write(
+                    &format!("{me}/src/user.rs"),
+                    &fill("use crate::names::inc;\n\npub const T: &str = inc!(\"../../$it/data.txt\");\n"),
+                );
+            }
+            "t-build-script" => {
+                // In a module of the script.
+                ws.write(&format!("{me}/build.rs"), "mod build_help;\n\nfn main() {\n    build_help::run();\n}\n");
+                let help = "pub fn run() {\n    let path = \"../$it/data.txt\";\n    println!(\"cargo::rerun-if-changed={path}\");\n    \
+                            assert!(!std::fs::read(path).unwrap().is_empty());\n}\n";
+                ws.write(&format!("{me}/build_help.rs"), &fill(help));
+            }
+            _ => {}
+        }
+    }
+    ws.lock();
+    ws.commit("crates");
+    (ws, names)
+}
+
+/// The members that cargo builds again in a build of the whole workspace, each with whether a crate it uses was built again too.
+#[cfg(unix)]
+fn rebuilt(ws: &Ws) -> BTreeMap<String, bool> {
+    let cargo = |args: &[&str]| {
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.args(args)
+            .current_dir(&ws.dir)
+            .env("CARGO_TARGET_DIR", ws.root.join("target-all"))
+            .env("CARGO_HOME", ws.root.join("cargo-home"));
+        let out = cmd.output().expect("run cargo");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mut names = Vec::new();
+    for line in cargo(&["check", "--workspace", "--all-targets", "--message-format", "json"]).lines() {
+        if line.contains("\"reason\":\"compiler-artifact\"") && line.contains("\"fresh\":false") {
+            let id = line.split("\"package_id\":\"").nth(1).unwrap().split('"').next().unwrap();
+            names.push(id.split('#').next().unwrap().rsplit('/').next().unwrap().to_owned());
+        }
+    }
+    let uses = |name: &str| {
+        let manifest = fs::read_to_string(ws.dir.join(name).join("Cargo.toml")).unwrap();
+        names.iter().any(|other| manifest.contains(&format!("path = \"../{other}\" }}")))
+    };
+    names.iter().map(|name| (name.clone(), uses(name))).collect()
+}
+
+/// In a workspace whose crates take each other's files in every way here, one file changes at a time. What cargo builds again is
+/// the truth: `affected` lints each of those crates, and tests the ones that no other crate's build explains.
+#[cfg(unix)]
+#[test]
+fn affected_lints_and_tests_what_cargo_builds_again() {
+    // `ONE_UNIT_SEED` and `ONE_UNIT_CHANGES`, for a longer search.
+    let var = |name: &str, default: u32| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let seed = var("ONE_UNIT_SEED", 90);
+    let mut state = seed;
+    let mut pick = |n: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as usize % n
+    };
+    let (ws, names) = taking("taking", &mut pick);
+    rebuilt(&ws);
+    let mut shown = 0;
+    for change in 0..var("ONE_UNIT_CHANGES", 12) {
+        let files =
+            ["data.txt", "src/m.rs", "src/part.rs", "src/part.inc", "src/part.txt", "src/tool.rs", "src/below.rs", "src/sub/deep.rs"];
+        // At first one that some crate takes, by the names its files have.
+        let taken = names.iter().skip(1).nth(change as usize).and_then(|me| {
+            let dir = ws.dir.join(me);
+            let own =
+                ["src/lib.rs", "Cargo.toml", "build_help.rs", "src/user.rs"].map(|f| fs::read_to_string(dir.join(f)).unwrap_or_default());
+            names.iter().find(|it| own.iter().any(|text| text.contains(&format!("../{it}/"))))
+        });
+        let it = taken.unwrap_or(&names[pick(names.len())]);
+        let file = format!("{it}/{}", files[if pick(2) == 0 { 0 } else { pick(files.len()) }]);
+        let text = fs::read_to_string(ws.dir.join(&file)).unwrap();
+        let is = |extension: &str| Path::new(&file).extension().is_some_and(|e| e == extension);
+        ws.write(&file, &if is("txt") { format!("{text}more\n") } else { format!("{text}// more\n") });
+        ws.commit(&file);
+
+        let (code, err) = ws.affected(&["HEAD~1"]);
+        let truth = rebuilt(&ws);
+        let said = |verb: &str| -> Vec<&str> {
+            let part = last(&err).split(verb).nth(1).unwrap_or("").split([';', '(', ')']).next().unwrap_or("");
+            part.split(", ").map(str::trim).collect()
+        };
+        let (tested, linted) = (said("clippy and test "), said("; clippy "));
+        for (name, explained) in &truth {
+            let name = name.as_str();
+            assert!(tested.contains(&name) || (*explained && linted.contains(&name)), "seed {seed}: {file} builds {truth:?}: {err}");
+        }
+        // Nobody compiles it, or somebody does and it is no reason to say "can't tell".
+        assert_eq!(code, Some(if truth.is_empty() && is("rs") { 125 } else { 0 }), "seed {seed}: {file}: {err}");
+        shown += usize::from(truth.keys().any(|name| name != it));
+    }
+    assert!(shown >= 3, "{shown} changes built another crate");
+}
+
+/// A changed file that breaks a crate which takes it from another one's directory, and only that crate.
+#[cfg(unix)]
+#[test]
+fn affected_fails_when_a_changed_file_breaks_a_crate_that_takes_it() {
+    let ws = Ws::new("changed-taken");
+    ws.write("base/src/gen.rs", "pub fn x() -> u32 {\n    1\n}\n");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/src/lib.rs", "include!(\"../../base/src/gen.rs\");\n\npub fn y() -> u32 {\n    x()\n}\n");
+    ws.commit("include");
+    let fails = |step: &str| {
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(last(&err).contains(step), "{err}");
+        ws.reset();
+    };
+    ws.write("base/src/gen.rs", "pub fn z() -> u32 {\n    1\n}\n");
+    fails("clippy base, lone, app");
+
+    fs::remove_file(ws.dir.join("lone/src/lib.rs")).unwrap();
+    ws.write("lone/src/lib.rs", "mod linked;\n\npub fn y() -> u32 {\n    linked::x()\n}\n");
+    std::os::unix::fs::symlink("../../base/src/gen.rs", ws.dir.join("lone/src/linked.rs")).unwrap();
+    ws.commit("symlink");
+    ws.write("base/src/gen.rs", "pub fn z() -> u32 {\n    1\n}\n");
+    fails("clippy base, lone, app");
+
+    // Its test fails, not its build.
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(include_str!(\"../../base/data.txt\"), \"data\\n\");\n}\n");
+    ws.commit("test");
+    ws.write("base/data.txt", "other\n");
+    fails("test base, lone");
+
+    // A path through a link in `base`, which now leads to another directory.
+    ws.write("base/v1/data.txt", "data\n");
+    ws.write("base/v2/data.txt", "other\n");
+    std::os::unix::fs::symlink("v1", ws.dir.join("base/now")).unwrap();
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(include_str!(\"../../base/now/data.txt\"), \"data\\n\");\n}\n");
+    ws.commit("link");
+    fs::remove_file(ws.dir.join("base/now")).unwrap();
+    std::os::unix::fs::symlink("v2", ws.dir.join("base/now")).unwrap();
+    fails("test base, lone");
+
+    // As does one that reads it when it runs.
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(std::fs::read(\"../base/data.txt\").unwrap(), b\"data\\n\");\n}\n");
+    ws.commit("runs");
+    ws.write("base/data.txt", "other\n");
+    fails("test base, lone");
+}
+
+/// Named, and not read in this build: no pass.
+#[test]
+fn affected_cant_tell_when_a_crate_names_a_changed_file_and_didnt_read_it() {
+    let ws = Ws::new("changed-unread");
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/src/lib.rs", "#[cfg(feature = \"x\")]\npub const T: &str = include_str!(\"../../base/data.txt\");\n");
+    ws.lock();
+    ws.commit("gated");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("base/data.txt changed and lone names it, but didn't compile it (try --all-features)"), "{err}");
+    let (code, err) = ws.affected(&["main", "--all-features"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // The build script doesn't tell cargo to run it again, so its last answer may be old.
+    ws.reset();
+    ws.write("lone/src/lib.rs", "");
+    ws.write("lone/build.rs", "fn main() {\n    assert_eq!(std::fs::read(\"../base/data.txt\").unwrap(), b\"data\\n\");\n}\n");
+    ws.commit("script");
+    let (code, err) = ws.affected(&["HEAD~1"]);
+    assert_eq!(code, Some(0), "{err}");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("the build script of lone names it without `cargo::rerun-if-changed`"), "{err}");
+    let told = "fn main() {\n    println!(\"cargo::rerun-if-changed=../base/data.txt\");\n    \
+                assert_eq!(std::fs::read(\"../base/data.txt\").unwrap(), b\"data\\n\");\n}\n";
+    ws.reset();
+    ws.write("lone/build.rs", told);
+    ws.commit("told");
+    let (code, err) = ws.affected(&["HEAD~1"]);
+    assert_eq!(code, Some(0), "{err}");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+}
+
+/// The cases that were left of a deleted file.
+#[test]
+fn affected_wont_pass_a_deleted_file_that_a_build_scripts_module_or_an_odd_include_names() {
+    let ws = Ws::new("deleted-odd");
+    ws.write("base/data.txt", "data\n");
+    ws.write("lone/build.rs", "mod help;\n\nfn main() {\n    help::run();\n}\n");
+    ws.write("lone/help.rs", "pub fn run() {\n    std::fs::read(\"../base/data.txt\").unwrap();\n}\n");
+    ws.commit("module");
+    breaks(&ws, "base/data.txt", 1);
+
+    fs::remove_file(ws.dir.join("lone/build.rs")).unwrap();
+    fs::remove_file(ws.dir.join("lone/help.rs")).unwrap();
+    for (name, lib) in [
+        ("an escape", "pub const T: &str = include_str!(\"../../base/dat\\x61.txt\");\n"),
+        (
+            "another macro's path",
+            "macro_rules! at {\n    () => {\n        \"../../base/data.txt\"\n    };\n}\n\npub const T: &str = include_str!(at!());\n",
+        ),
+        (
+            "its own concat",
+            "macro_rules! concat {\n    ($a:literal, $b:literal) => {\n        $a\n    };\n}\n\n\
+             pub const T: &str = include_str!(concat!(\"../../base/data.txt\", \"x\"));\n",
+        ),
+        (
+            "a name that ends in macro_rules",
+            "macro_rules! my_macro_rules {\n    ($m:ident $p:literal) => {\n        $m!($p)\n    };\n}\n\npub const T: &str = my_macro_rules!(include_str \"../../base/data.txt\");\n",
+        ),
+    ] {
+        ws.write("lone/src/lib.rs", lib);
+        ws.commit(name);
+        breaks(&ws, "base/data.txt", 1);
+    }
+    // An included file that isn't `.rs`.
+    ws.write("lone/src/lib.rs", "include!(\"part.inc\");\n");
+    ws.write("lone/src/part.inc", "pub const T: &str = include_str!(\"../../base/data.txt\");\n");
+    ws.commit("part");
+    breaks(&ws, "base/data.txt", 1);
 }
 
 #[test]
@@ -4163,7 +4466,9 @@ fn rustdoc_names_the_changed_files_it_does_not_cover() {
 
     let wider = format!("{root}missing_crate_level_docs = \"warn\"\n");
     for (file, text, code, says) in [
-        ("README.md", "See [`nothing`].\n", 125, "README.md changed and no step covers it"),
+        ("README.md", "Still fine.\n", 125, "README.md changed and no step covers it"),
+        // `lone` has it in its docs.
+        ("README.md", "See [`nothing`].\n", 1, "FAILED: rustdoc app, base, lone"),
         ("Cargo.toml", &*wider, 125, "Cargo.toml changed and no step covers it"),
         (".cargo/config.toml", "[build]\nrustdocflags = []\n", 125, ".cargo/config.toml changed and no step covers it"),
         ("app/src/m.rs", broken, 125, "app/src/m.rs changed and no documented crate read it (try -- --all-features)"),

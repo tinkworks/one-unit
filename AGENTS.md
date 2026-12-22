@@ -13,6 +13,8 @@ Runs one test, or lints one crate, and says whether it passed.
   No I/O.
 - `src/platforms.rs`: which crates of a workspace can behave differently on one target than on another, from their
   manifests and a token scan of their sources (`Source`, kept by the caller). No I/O.
+- `src/named.rs`: which paths a Rust file writes, where rustc reads them from, and whether one leads to a given file. No I/O.
+- `src/readers.rs`: who reads a changed file from another crate's directory or through a symlink, for `affected`.
 - `src/reach.rs`: which crates a change reaches, from `Cargo.lock`, where each package by path is and, for
   `reach_reading`, its manifest's `reads`. No I/O.
 - `src/flags.rs`: the packages and features that cargo's arguments ask for, and whether the manifests have those

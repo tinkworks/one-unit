@@ -29,6 +29,20 @@ pub(crate) fn artifact(message: &Value) -> Option<Artifact> {
     })
 }
 
+/// What a build script of a package by path told cargo when it last ran, from cargo's message about it: the package's id, and
+/// where cargo may keep what it printed. Cargo before 1.100 kept it beside `out/`, in `output`.
+pub(crate) fn script(message: &Value) -> Option<(String, [PathBuf; 2])> {
+    let id = message["package_id"].as_str().filter(|id| message["reason"] == "build-script-executed" && id.contains("path+file:"))?;
+    let unit = Path::new(message["out_dir"].as_str()?).parent()?;
+    Some((id.to_owned(), [unit.join("run/stdout"), unit.join("output")]))
+}
+
+/// The paths that a build script says cargo is to watch, in what it printed. From its package's directory.
+pub(crate) fn watched(printed: &str) -> impl Iterator<Item = &str> {
+    let told = |line: &'_ str| line.strip_prefix("cargo::").or_else(|| line.strip_prefix("cargo:")).map(str::len);
+    printed.lines().filter_map(move |line| line[line.len() - told(line)?..].strip_prefix("rerun-if-changed=")).map(str::trim_end)
+}
+
 /// Where rustc may have written the dep-info for a file it made: `NAME.d` beside `libNAME.rmeta`, or a binary `NAME`.
 /// Cargo before 1.100 names a copy of a build script, `build-script-build`, in `PACKAGE-HASH/`, where rustc wrote
 /// `build_script_build-HASH.d`.

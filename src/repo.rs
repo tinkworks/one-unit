@@ -488,6 +488,12 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
     unread
 }
 
+/// The files that rustc read for this artifact, as its dep-info has them, and none if that can't be found or read.
+pub(crate) fn reads(root: &Path, artifact: &Artifact) -> Vec<PathBuf> {
+    let dep_infos = artifact.files.iter().flat_map(|f| depinfo::paths(f));
+    dep_infos.flat_map(|d| depinfo::sources(&fs::read_to_string(d).unwrap_or_default(), root)).collect()
+}
+
 /// Why a file [`gone_but_named`] finds is no pass.
 pub(crate) const GONE: &str =
     "is gone and a `mod`, `#[path]`, include, build script, manifest or symlink may still name it behind a cfg that is off";
@@ -625,7 +631,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
 }
 
 /// The Rust files below `top` that git ignores.
-fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // A directory that is ignored whole, such as `target/`, git names without its files: each is looked
     // into, but not where cargo builds or npm installs.
     let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
@@ -679,13 +685,13 @@ fn read_by_alias(
 }
 
 /// Whether the disk `top` is on finds a name in another case.
-fn case_blind(top: &Path) -> bool {
+pub(crate) fn case_blind(top: &Path) -> bool {
     let git = top.join(".git");
     git.exists() && top.join(".GIT").exists()
 }
 
 /// The symlinks below `top`, tracked and untracked, with the path each leads to (lower case where the disk ignores case).
-fn symlinks(top: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+pub(crate) fn symlinks(top: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     let mut links = Vec::new();
     // `<mode> <object> <stage>\t<path>`: 120000 is a symlink.
     let staged = git_bytes(top, &["ls-files", "-z", "--stage"])?;
@@ -701,20 +707,30 @@ fn symlinks(top: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     for link in links {
         let (Ok(to), Some(parent)) = (fs::read_link(&link), link.parent()) else { continue };
         let Ok(parent) = parent.canonicalize() else { continue };
-        let mut at = PathBuf::new();
-        for part in parent.join(to).components() {
-            match part {
-                Component::ParentDir => {
-                    at.pop();
-                }
-                Component::CurDir => {}
-                other => at.push(other),
-            }
-        }
+        let at = normal(&parent.join(to));
         let at = if blind { PathBuf::from(at.to_string_lossy().to_lowercase()) } else { at };
         found.push((link, at));
     }
     Ok(found)
+}
+
+/// `path` without its `.`s and `..`s, whatever is a symlink on its way.
+pub(crate) fn normal(path: &Path) -> PathBuf {
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(at.pop()),
+            Component::CurDir => {}
+            other => at.push(other),
+        }
+    }
+    at
+}
+
+/// The Rust files below `top`, tracked and untracked.
+pub(crate) fn rust_files(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", "*.rs"])?)?;
+    Ok(listed.into_iter().map(|f| top.join(f)).collect())
 }
 
 /// The module a Rust file is: its stem, or for a `mod.rs` its directory's name.
@@ -835,10 +851,10 @@ impl Before {
         for path in &put_back {
             let Some(content) = was(path, "blob") else { continue };
             // A directory lists each entry as `<mode> <name>\0<id>`, and this is the mode of a link.
-            let entry = format!("120000 {}\0", path.file_name().unwrap_or_default().display());
-            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, entry.as_bytes()));
+            let entry = [b"120000 ", path.file_name().unwrap_or_default().as_encoded_bytes(), b"\0"].concat();
+            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, &entry));
             if is_link {
-                link(Path::new(str::from_utf8(content)?), &before.at(path))?;
+                link(&self::path(content)?, &before.at(path))?;
             } else {
                 File::create_new(before.at(path))?.write_all(content)?;
             }
@@ -898,9 +914,11 @@ fn link(_: &Path, _: &Path) -> std::io::Result<()> {
 /// What each path is at this commit, `blob` or `tree`, with the content. Those it doesn't have are left out. `names` is a
 /// file to ask git with.
 fn objects<'a>(top: &Path, commit: &str, paths: BTreeSet<&'a Path>, names: &Path) -> anyhow::Result<BTreeMap<&'a Path, (String, Vec<u8>)>> {
-    let ask: Vec<_> = paths.iter().map(|f| format!("{commit}:{}", f.strip_prefix(top).unwrap_or(f).display())).collect();
-    anyhow::ensure!(!ask.iter().any(|name| name.contains('\n')), "a file's name has a line end in it");
-    fs::write(names, ask.join("\n"))?;
+    // As bytes: a name needn't be UTF-8.
+    let ask = paths.iter().map(|f| [commit.as_bytes(), b":", f.strip_prefix(top).unwrap_or(f).as_os_str().as_encoded_bytes()].concat());
+    let ask: Vec<Vec<u8>> = ask.collect();
+    anyhow::ensure!(!ask.iter().any(|name| name.contains(&b'\n')), "a file's name has a line end in it");
+    fs::write(names, ask.join(&b'\n'))?;
     let out =
         Command::new("git").arg("-C").arg(top).args(["cat-file", "--batch"]).stdin(File::open(names)?).output().context("start git")?;
     anyhow::ensure!(out.status.success(), "`git cat-file` said: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -932,8 +950,19 @@ pub(crate) struct Workspace {
     ignore: Vec<String>,
     /// The list of each package that has one, by index and from its directory.
     reads: Vec<(usize, Vec<String>)>,
+    /// The root file of each target of each package by path.
+    pub(crate) roots: Vec<Root>,
     pub(crate) host: String,
     pub(crate) all_features: bool,
+}
+
+/// A target's root file, as cargo resolves the manifest.
+pub(crate) struct Root {
+    /// Index of its package's node.
+    pub(crate) node: usize,
+    pub(crate) file: PathBuf,
+    /// Whether it is the build script.
+    pub(crate) script: bool,
 }
 
 impl Workspace {
@@ -1023,6 +1052,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
     let mut reads = Vec::new();
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();
+    let mut roots = Vec::new();
     let mut index = HashMap::new();
     for package in meta["packages"].as_array().with_context(lacks)? {
         let id = text(package, "id")?;
@@ -1046,6 +1076,12 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
                 let name = text(dep, "name")?;
                 lists.push((dep["rename"].as_str().unwrap_or(&name).to_owned(), name));
             }
+            for target in package["targets"].as_array().with_context(lacks)? {
+                let file = normal(Path::new(&text(target, "src_path")?));
+                // One that is gone has no real path of its own, and its directory can have one.
+                let real = file.parent().zip(file.file_name()).and_then(|(dir, name)| Some(dir.canonicalize().ok()?.join(name)));
+                roots.push(Root { node: nodes.len(), file: real.unwrap_or(file), script: target["kind"][0] == "custom-build" });
+            }
         }
         nodes.push(Node {
             krate: Krate { name: text(package, "name")?, id },
@@ -1066,5 +1102,5 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
             nodes[from].deps.push(Dep { to, dev });
         }
     }
-    Ok(Workspace { root, nodes, ignore, reads, host: host.to_owned(), all_features })
+    Ok(Workspace { root, nodes, ignore, reads, roots, host: host.to_owned(), all_features })
 }
