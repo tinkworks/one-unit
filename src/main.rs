@@ -154,6 +154,10 @@ enum Cmd {
         /// matches no test, or that nextest rejects, is 125.
         #[arg(long, value_name = "EXPR", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         filterset: Option<String>,
+        /// Print the crates it would lint and test, one a line with the reason, and build nothing. No answer about the change:
+        /// 0 is a plan, and 125 one that is known not to end in a pass, or none.
+        #[arg(long)]
+        plan: bool,
     },
     /// Run named checks and report each one, in the order given, with its output and how long it took.
     Run {
@@ -231,6 +235,10 @@ fn main() -> ExitCode {
             say(&format!("{verdict}: {what} ({:.2} s)", start.elapsed().as_secs_f64()));
             ExitCode::from(verdict.code())
         }
+        Ok(Answered::Planned(what)) => {
+            say(&format!("{PLANNED}: {what} ({:.2} s)", start.elapsed().as_secs_f64()));
+            ExitCode::SUCCESS
+        }
         Ok(Answered::Code(code)) => ExitCode::from(code),
         Err(e) => {
             say(&format!("{e:#}"));
@@ -242,8 +250,13 @@ fn main() -> ExitCode {
 /// What a command came to: a verdict to print, or an exit code it has reported itself.
 enum Answered {
     Verdict(Verdict, String),
+    /// What would run, and nothing did. Not a verdict, so nothing can take it for a pass.
+    Planned(String),
     Code(u8),
 }
+
+/// How the answer of `affected --plan` starts.
+const PLANNED: &str = "planned, nothing was checked";
 
 impl From<(Verdict, String)> for Answered {
     fn from((verdict, what): (Verdict, String)) -> Self {
@@ -308,9 +321,7 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
             cmd.args(["check", "--no-default-features", "-p", &package, "--features", &feature]).args(extra);
             Ok((check(cmd, &package)?, format!("feature {package}/{feature}")).into())
         }
-        Cmd::Affected { base, ignore, all_features, filterset } => {
-            affected(&base, &ignore, all_features, filterset.as_deref()).map(Answered::from)
-        }
+        Cmd::Affected { base, ignore, all_features, filterset, plan } => affected(&base, &ignore, all_features, filterset.as_deref(), plan),
         Cmd::Run { parallel, checks } => {
             let checks = run::parse(&checks).unwrap_or_else(|e| misuse(ErrorKind::ValueValidation, e));
             Ok(Answered::Code(run::all(parallel, &checks)?))
@@ -622,6 +633,11 @@ pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// `text` without what ends a line or moves the cursor: a file can have any name, and one crate has one line.
+fn one_line(text: &str) -> String {
+    text.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
+}
+
 fn names<'a>(crates: impl IntoIterator<Item = &'a Krate>) -> String {
     crates.into_iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")
 }
@@ -635,57 +651,79 @@ fn features_around(workspace: &Workspace, top: &Path, merge_base: &str, files: &
     })
 }
 
-/// Clippy, then test, the members that use a package whose features changed, and that the tests in `steps` weren't run for.
-/// `steps` have passed. `None` if there is no such member.
-fn recheck(
-    workspace: &Workspace,
-    (before, whole): &(Features, Features),
-    steps: &[(&str, Vec<Krate>); 2],
-    filterset: Option<&str>,
-) -> anyhow::Result<Option<(Verdict, String)>> {
-    let nodes = &workspace.nodes;
-    let moved = &affected::refeatured(nodes, whole, before);
-    let mut shared = affected::who_uses(nodes, moved);
-    shared.retain(|k| !steps[1].1.contains(k));
-    if shared.is_empty() {
-        return Ok(None);
+/// The members that use a package whose features changed, and that the tests in the first steps aren't run for.
+struct Shared<'a> {
+    workspace: &'a Workspace,
+    /// The features now, in a build of the whole workspace.
+    whole: Features,
+    /// The packages whose features changed.
+    moved: BTreeSet<usize>,
+    crates: BTreeSet<Krate>,
+}
+
+impl<'a> Shared<'a> {
+    /// `None` if there is no such member. `tested` are the crates that the first steps test.
+    fn find(workspace: &'a Workspace, (before, whole): (Features, Features), tested: &[Krate]) -> Option<Self> {
+        let nodes = &workspace.nodes;
+        let moved = affected::refeatured(nodes, &whole, &before);
+        let mut crates = affected::who_uses(nodes, &moved);
+        crates.retain(|k| !tested.contains(k));
+        if crates.is_empty() {
+            return None;
+        }
+        say(&format!("features changed of {}, used by {}", names(moved.iter().map(|&i| &nodes[i].krate)), names(&crates)));
+        Some(Self { workspace, whole, moved, crates })
     }
-    say(&format!("features changed of {}, used by {}", names(moved.iter().map(|&i| &nodes[i].krate)), names(&shared)));
-    // The packages that a step builds with other features than the whole workspace does.
-    let others = |crates: &BTreeSet<Krate>| -> anyhow::Result<BTreeSet<usize>> {
-        Ok(affected::refeatured(nodes, &workspace.features(Some(crates)).context("can't tell")?, whole))
-    };
+
+    /// The packages that a step for `crates` builds with other features than the whole workspace does.
+    fn others(&self, crates: &BTreeSet<Krate>) -> anyhow::Result<BTreeSet<usize>> {
+        let features = self.workspace.features(Some(crates)).context("can't tell")?;
+        Ok(affected::refeatured(&self.workspace.nodes, &features, &self.whole))
+    }
+
+    /// What to run a step for that was run for `done`. With who else asks for the features, if anybody is left to run it for.
+    fn step(&self, done: &[Krate]) -> anyhow::Result<BTreeSet<Krate>> {
+        let done = done.iter().cloned().collect();
+        let mut crates = &self.crates - &done;
+        if crates.len() < self.crates.len() && !self.others(&done)?.is_disjoint(&self.moved) {
+            crates.clone_from(&self.crates);
+        }
+        if !crates.is_empty() {
+            // Alone they would pass without the feature that the change turned on.
+            crates.extend(affected::who_uses(&self.workspace.nodes, &(&self.others(&crates)? & &self.moved)));
+        }
+        Ok(crates)
+    }
+}
+
+/// Clippy, then test, the members in `shared`. `steps` have passed.
+fn recheck(shared: &Shared<'_>, steps: &[(&str, Vec<Krate>); 2], filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
+    let nodes = &shared.workspace.nodes;
     let mut helpers = BTreeSet::new();
     for (verb, done) in steps {
-        let done = done.iter().cloned().collect();
-        let mut crates = &shared - &done;
-        if crates.len() < shared.len() && !others(&done)?.is_disjoint(moved) {
-            crates.clone_from(&shared);
-        }
+        let mut crates = shared.step(done)?;
         if crates.is_empty() {
             continue;
         }
-        // Alone they would pass without the feature that the change turned on.
-        crates.extend(affected::who_uses(nodes, &(&others(&crates)? & moved)));
         loop {
-            let mut cmd = step(verb, &crates, workspace.all_features, filterset);
+            let mut cmd = step(verb, &crates, shared.workspace.all_features, filterset);
             let status = if *verb == "clippy" { compile(cmd)?.0 } else { cmd.status().context("start cargo")? };
             if passed(verb, status, filterset)? {
                 break;
             }
             // One of them can use a feature that only some other crate asks for. That isn't the change's fault, so it has to fail
             // with that crate too.
-            let more = &affected::who_uses(nodes, &others(&crates)?) - &crates;
+            let more = &affected::who_uses(nodes, &shared.others(&crates)?) - &crates;
             if more.is_empty() {
-                return Ok(Some((Verdict::Failed, format!("{verb} {}", names(&crates)))));
+                return Ok((Verdict::Failed, format!("{verb} {}", names(&crates))));
             }
             say(&format!("{verb} again with {}, for the features of the whole workspace", names(&more)));
             crates.extend(more);
         }
-        helpers.extend(&crates - &shared);
+        helpers.extend(&crates - &shared.crates);
     }
     let with = if helpers.is_empty() { String::new() } else { format!(" (built with {})", names(&helpers)) };
-    Ok(Some((Verdict::Passed, format!("clippy and test {}{with}", names(&shared)))))
+    Ok((Verdict::Passed, format!("clippy and test {}{with}", names(&shared.crates))))
 }
 
 /// `path` past its symlinks, if it is there.
@@ -889,6 +927,79 @@ impl Change {
         features_around(&self.workspace, &self.top, &self.merge_base, &self.files)
     }
 
+    /// Who is left to check for changed features after `steps`, or why that can't be told.
+    fn shared(&self, steps: &[(&str, Vec<Krate>); 2]) -> Result<Option<Shared<'_>>, String> {
+        let tested = &steps[1].1;
+        // Nothing else changes the features of a package. If every member changed, nobody is left to find.
+        if !self.can_refeature(tested.len()) {
+            return Ok(None);
+        }
+        self.features().map(|features| Shared::find(&self.workspace, features, tested)).map_err(|e| blind(&e))
+    }
+
+    /// Why steps that pass don't vouch for the change, as far as it shows before anything is built: a file that no step covers,
+    /// then one that is gone and may still be named.
+    fn uncovered(&self) -> [Option<String>; 2] {
+        let unchecked = self.plan.unchecked();
+        let named: Vec<&Path> = self.gone.named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
+        let hint = if self.workspace.all_features { "" } else { " (try --all-features)" };
+        [
+            (!unchecked.is_empty()).then(|| format!("{} changed and no step covers it", self.shown(&unchecked))),
+            (!named.is_empty()).then(|| format!("{} {}{hint}", self.shown(&named), repo::GONE)),
+        ]
+    }
+
+    /// Prints what `affected` starts with, `steps` and then who shares a changed feature, each crate with its reason. `what` is the
+    /// command.
+    fn print_plan(&self, what: &str, steps: &[(&str, Vec<Krate>); 2]) -> anyhow::Result<Answered> {
+        let nodes = &self.workspace.nodes;
+        let mut lines = Vec::new();
+        let (mut linted, mut tested) = (BTreeSet::new(), BTreeSet::new());
+        let mut add = |[lint, test]: [&BTreeSet<Krate>; 2], why: &dyn Fn(&Krate) -> String| {
+            let verb = |k: &Krate| match (lint.contains(k), test.contains(k)) {
+                (true, true) => "clippy and test",
+                (true, false) => "clippy",
+                _ => "test",
+            };
+            // The tested ones first, as the answer of a run has them.
+            let (first, rest): (BTreeSet<&Krate>, BTreeSet<&Krate>) = lint.union(test).partition(|k| test.contains(k));
+            lines.extend(first.into_iter().chain(rest).map(|k| format!("{} {}: {}\n", verb(k), k.name, one_line(&why(k)))));
+            linted.extend(lint.iter().cloned());
+            tested.extend(test.iter().cloned());
+        };
+        let [lint, test] = [0, 1].map(|i| steps[i].1.iter().cloned().collect());
+        add([&lint, &test], &|k| self.plan.why.get(k).map_or_else(String::new, |why| why.text(|f| self.shown(&[f]))));
+        let shared = self.shared(steps);
+        let mut late = None;
+        if let Ok(Some(shared)) = &shared {
+            let ways = affected::ways(nodes, &shared.moved);
+            let why = |k: &Krate| {
+                let at = nodes.iter().position(|n| n.krate == *k);
+                match at.and_then(|at| ways.get(&at)).filter(|_| shared.crates.contains(k)) {
+                    Some(way) => format!("{}; {} has other features now", way.text(nodes), nodes[way.of].krate.name),
+                    None if shared.crates.contains(k) => "it has other features now".to_owned(),
+                    None => "built along, for the features it asks for".to_owned(),
+                }
+            };
+            match shared.step(&steps[0].1).and_then(|lint| Ok([lint, shared.step(&steps[1].1)?])) {
+                Ok([lint, test]) => add([&lint, &test], &why),
+                // A run gets here after its first steps, and ends with this.
+                Err(e) => late = Some(format!("the features of a part of the workspace can't be read: {:#}", e.root_cause())),
+            }
+        }
+        if lines.is_empty() && late.is_none() {
+            return Err(self.nothing());
+        }
+        // Nobody reading it doesn't change the answer.
+        drop(std::io::stdout().write_all(lines.concat().as_bytes()));
+        say("only a build tells the rest: it can fail, add crates (one that turns out to read a changed file is tested, and who uses it \
+             is linted), or end in 125 (such as for a changed source file that nothing compiles)");
+        let count = format!("{what}: clippy {}, test {}, of {} crates", linted.len(), tested.len(), self.plan.members);
+        let reasons: Vec<String> = self.uncovered().into_iter().flatten().chain(shared.err()).chain(late).collect();
+        anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({PLANNED}: {count})", reasons.join("; "));
+        Ok(Answered::Planned(count))
+    }
+
     /// What linting the docs of `linted` doesn't vouch for, although it passed.
     fn undocumented(&self, linted: &[Krate], documents: &repo::Documents, reports: &[rustdoc::Report]) -> anyhow::Result<Vec<String>> {
         let mut reasons = Vec::new();
@@ -996,7 +1107,8 @@ fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra:
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
-fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
+/// With `plan_only` it prints the crates it starts with, and builds nothing.
+fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>, plan_only: bool) -> anyhow::Result<Answered> {
     let change = Change::since(base, ignore, all_features, &[])?;
     let Change { workspace, lists, plan, .. } = &change;
     let root = &workspace.root;
@@ -1012,10 +1124,12 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         eprintln!("one-unit: not in any crate: {}", shown(&plan.outside.iter().map(PathBuf::as_path).collect::<Vec<_>>()));
     }
 
+    let mut steps = plan.steps();
+    if plan_only {
+        return change.print_plan(&what, &steps);
+    }
     // A symlink's own path has to be read, as the file it leads to has to.
     let sources: Vec<PathBuf> = plan.sources.iter().chain(&change.readers.links).cloned().collect();
-    // Clippy type-checks the dependents too, and in one run, so nothing is built a second time for them.
-    let mut steps = [("clippy", [&plan.changed[..], &plan.dependents].concat()), ("test", plan.changed.clone())];
     let mut built = Built::default();
     let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
     for i in 0..steps.len() {
@@ -1029,7 +1143,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
             built = more;
             if status.success() {
                 if let Some(users) = change.promote(&mut steps, &mut built, filterset)? {
-                    return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&users))));
+                    return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&users))).into());
                 }
                 unread = repo::unread(root, &sources, &built.artifacts.iter().collect::<Vec<_>>());
             }
@@ -1054,7 +1168,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
             cmd.status().context("start cargo")?
         };
         if !passed(verb, status, filterset)? {
-            return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(crates))));
+            return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(crates))).into());
         }
     }
 
@@ -1066,17 +1180,14 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     if crates.len() > tested.len() {
         ran.push(format!("clippy {}", names(crates.iter().filter(|k| !tested.contains(k)))));
     }
-    // Nothing else changes the features of a package. If every member changed, nobody is left to find.
-    let mut shared = None;
-    if change.can_refeature(tested.len()) {
-        match change.features() {
-            Ok(features) => match recheck(workspace, &features, &steps, filterset)? {
-                Some((Verdict::Passed, which)) => ran.push(format!("for changed features {which}")),
-                Some((verdict, which)) => return Ok((verdict, format!("{what}: {which}"))),
-                None => {}
-            },
-            Err(e) => shared = Some(blind(&e)),
-        }
+    let mut blind = None;
+    match change.shared(&steps) {
+        Ok(Some(shared)) => match recheck(&shared, &steps, filterset)? {
+            (Verdict::Passed, which) => ran.push(format!("for changed features {which}")),
+            (verdict, which) => return Ok((verdict, format!("{what}: {which}")).into()),
+        },
+        Ok(None) => {}
+        Err(why) => blind = Some(why),
     }
     if ran.is_empty() {
         return Err(change.nothing());
@@ -1085,27 +1196,21 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
-    let named: Vec<&Path> = change.gone.named.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
-    let mut reasons = Vec::new();
-    if !unchecked.is_empty() {
-        reasons.push(format!("{} changed and no step covers it", shown(&unchecked)));
-    }
+    let [uncovered, named] = change.uncovered();
+    let mut reasons = Vec::from_iter(uncovered);
     if !unread.is_empty() {
         let hint = if all_features { "" } else { " (try --all-features)" };
         reasons.push(format!("{} changed and nothing compiled it{hint}", shown(&unread)));
     }
-    if !named.is_empty() {
-        let hint = if all_features { "" } else { " (try --all-features)" };
-        reasons.push(format!("{} {}{hint}", shown(&named), repo::GONE));
-    }
+    reasons.extend(named);
     reasons.extend(change.unseen(&built, if all_features { "" } else { " (try --all-features)" }));
     if !untested.is_empty() {
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
         reasons.push(format!("{} {why}", shown(&untested)));
     }
-    reasons.extend(shared);
+    reasons.extend(blind);
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
-    Ok((Verdict::Passed, ran))
+    Ok((Verdict::Passed, ran).into())
 }
 
 #[cfg(test)]
@@ -1121,6 +1226,11 @@ mod tests {
         assert_eq!(quoted("test(a)"), "'test(a)'");
         assert_eq!(quoted("test(it's)"), r"'test(it'\''s)'");
         assert_eq!(quoted(""), "''");
+    }
+
+    #[test]
+    fn a_reason_is_one_line_whatever_a_file_is_called() {
+        assert_eq!(one_line("a/x\nclippy b: \u{1b}[2K é changed"), "a/x\\nclippy b: \\u{1b}[2K é changed");
     }
 
     #[test]

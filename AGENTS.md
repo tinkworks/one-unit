@@ -6,7 +6,8 @@ Runs one test, or lints one crate, and says whether it passed.
 
 - `src/unit.rs`: what to run (`Unit`, a list of tests), and the verdict from the test harness's output (`Tally`). No I/O.
 - `src/list.rs`: runs the tests of a list, one process for each unit, and tries again alone what failed with others.
-- `src/affected.rs`: which crates a change touches, and their dependents. No I/O.
+- `src/affected.rs`: which crates a change touches, and their dependents, each with why. `affected --plan` prints it, and a run
+  starts from it. No I/O.
 - `src/deps.rs`: which packages a change to `Cargo.lock` or the root `Cargo.toml` is about, the features in what
   `cargo tree` prints, and the `reads` of a package's `Cargo.toml` (or "can't tell"). No I/O.
 - `src/cfg.rs`: `cfg` predicates and their value on a target (`Target`, macOS on Apple silicon, Linux on x86-64).

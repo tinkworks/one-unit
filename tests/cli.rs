@@ -1,6 +1,6 @@
 //! Runs the built binary on `tests/fixture`, and in git repositories made under `CARGO_TARGET_TMPDIR`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -228,9 +228,12 @@ impl Ws {
     }
 
     fn affected_with(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String) {
+        let plain = args;
         let args = [&["affected"], args].concat();
         if !self.untouched {
-            return self.one_unit(cwd, &args, env);
+            let answer = self.one_unit(cwd, &args, env);
+            self.agrees_with_its_plan(cwd, plain, env, &answer);
+            return answer;
         }
         // Cargo brings the checkout's own lockfile up to date first, as any command of it does.
         let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
@@ -238,11 +241,68 @@ impl Ws {
         cargo.output().expect("run cargo");
         let before = self.files();
         let answer = self.one_unit(cwd, &args, env);
+        self.agrees_with_its_plan(cwd, plain, env, &answer);
         let after = self.files();
         let changed: Vec<_> = before.iter().filter(|(path, text)| after.get(*path) != Some(text)).map(|(path, _)| path).collect();
         let new: Vec<_> = after.keys().filter(|path| !before.contains_key(*path)).collect();
         assert!(changed.is_empty() && new.is_empty(), "changed or gone: {changed:?}, new: {new:?}\n{}", answer.1);
         answer
+    }
+
+    /// The exit code, stdout and stderr of `affected --plan`.
+    fn plan(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+        let out = self.command(cwd, &[&["affected", "--plan"], args].concat(), env).output().expect("run one-unit");
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    /// What `--plan` says beside the answer of the same run without it. So each test of `affected` is one of the plan too, but
+    /// for those that change the environment: they count calls, or put something in cargo's place.
+    fn agrees_with_its_plan(&self, cwd: &str, args: &[&str], env: &[(&str, &str)], (code, err): &(Option<i32>, String)) {
+        if !env.is_empty() || *code == Some(2) {
+            return;
+        }
+        let (planned, out, says) = self.plan(cwd, args, env);
+        let at = || format!("{args:?}\nplan {planned:?}: {out}{says}\nrun {code:?}: {err}");
+        assert!(!says.contains("passed") && !says.contains("FAILED"), "{}", at());
+        let time = |line: &str| line.rsplit_once(" (").filter(|(_, t)| t.ends_with(" s)")).map_or(line, |(line, _)| line).to_owned();
+        let (answer, plan) = (time(last(err)), time(last(&says)));
+        if out.is_empty() {
+            assert_eq!((planned, *code, &plan), (Some(125), Some(125), &answer), "{}", at());
+            return;
+        }
+        let lists = lists_of(&out);
+        // Only a build could tell these.
+        let grew = err.contains("so tested too: ") || err.contains("for the features of the whole workspace");
+        let reasons = plan.split_once("can't tell, ").map_or("", |(_, rest)| rest.split(" (planned, ").next().unwrap());
+        assert_eq!(planned, Some(if reasons.is_empty() { 0 } else { 125 }), "{}", at());
+        if let Some(rest) = answer.strip_prefix("one-unit: FAILED: ") {
+            let (verb, crates) = rest.rsplit_once(": ").unwrap().1.split_once(' ').unwrap();
+            assert!(grew || crates.split(", ").all(|k| lists[verb].contains(k)), "{}", at());
+            return;
+        }
+        assert!(reasons.split("; ").all(|reason| answer.contains(reason)), "{}", at());
+        if *code == Some(0) {
+            assert_eq!(planned, Some(0), "{}", at());
+        } else if reasons.is_empty() {
+            let late = ["compile", "tests ran without it", "rerun-if-changed", "nothing runs the tests of", "filterset"];
+            assert!(late.iter().any(|why| answer.contains(why)), "the plan could have said so: {}", at());
+        }
+        let Some((_, ran)) = answer.rsplit_once(": clippy") else { return };
+        let mut run = BTreeMap::from([("clippy", BTreeSet::new()), ("test", BTreeSet::new())]);
+        for part in format!("clippy{ran}").trim_end_matches(')').split("; ") {
+            let part = part.trim_start_matches("for changed features ").split(" (built with ").next().unwrap();
+            let (tested, crates) = match part.strip_prefix("clippy and test ") {
+                Some(crates) => (true, crates),
+                None => (false, part.strip_prefix("clippy ").unwrap()),
+            };
+            for verb in ["clippy", "test"].into_iter().filter(|verb| tested || *verb == "clippy") {
+                run.get_mut(verb).unwrap().extend(crates.split(", ").map(str::to_owned));
+            }
+        }
+        for (verb, crates) in &run {
+            let same = if grew { lists[verb].is_subset(crates) } else { answer.contains("built with") || lists[verb] == *crates };
+            assert!(same, "{verb} {crates:?}: {}", at());
+        }
     }
 
     /// Every file of the checkout and around it, with its content, and what git says about them. Not what a build writes, nor
@@ -295,6 +355,20 @@ impl Ws {
         }
         cmd
     }
+}
+
+/// The crates that each step has in the lines of a plan.
+fn lists_of(plan: &str) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let mut lists = BTreeMap::from([("clippy", BTreeSet::new()), ("test", BTreeSet::new())]);
+    for line in plan.lines() {
+        let (what, why) = line.split_once(": ").unwrap();
+        assert!(!why.is_empty(), "{line}");
+        let (verbs, name) = what.rsplit_once(' ').unwrap();
+        for verb in verbs.split(" and ") {
+            lists.get_mut(verb).unwrap().insert(name.to_owned());
+        }
+    }
+    lists
 }
 
 fn last(stderr: &str) -> &str {
@@ -2330,8 +2404,17 @@ impl Ws {
 
     /// Whether `cargo check` passes on the whole workspace: what `affected` answers for.
     fn check_all(&self) -> bool {
+        self.check_with(&[])
+    }
+
+    /// The same with the tests, so with what only they ask for.
+    fn check_all_targets(&self) -> bool {
+        self.check_with(&["--all-targets"])
+    }
+
+    fn check_with(&self, more: &[&str]) -> bool {
         let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-        cmd.args(["check", "--workspace", "--quiet"]).current_dir(&self.dir).env("CARGO_HOME", self.root.join("cargo-home"));
+        cmd.args(["check", "--workspace", "--quiet"]).args(more).current_dir(&self.dir).env("CARGO_HOME", self.root.join("cargo-home"));
         cmd.env("CARGO_TARGET_DIR", self.root.join("target-all")).output().expect("run cargo").status.success()
     }
 }
@@ -5208,4 +5291,182 @@ fn rustdoc_takes_no_report_for_another_target_of_the_same_file() {
         assert_eq!(code, Some(125), "{name}: {text}");
         assert!(last_said(&text).contains("files of bin x changed while it was linted"), "{name}: {text}");
     }
+}
+
+/// A cargo that writes each call to `calls`, one line each.
+fn every_call(ws: &Ws) -> [(&'static str, String); 3] {
+    let (fake, calls) = (ws.root.join("cargo"), ws.root.join("calls"));
+    fs::write(&fake, "#!/bin/sh\necho \"$*\" >> \"$CALLS\"\nexec \"$REAL_CARGO\" \"$@\"\n").unwrap();
+    fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+    let real = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    [("CARGO", text(fake)), ("REAL_CARGO", real), ("CALLS", text(calls))]
+}
+
+/// A name, the files that change, the exit code of a run and the lines of the plan.
+type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], i32, &'a str);
+
+/// The crates in the plan are the ones that cargo is then started for, step by step, and the plan starts cargo only to read.
+#[test]
+fn affected_plans_what_a_run_builds_and_builds_nothing() {
+    let ws = Ws::with_shared("plan");
+    ws.write("base/build.rs", "fn main() {\n    println!(\"cargo::rerun-if-changed=build.rs\");\n}\n");
+    ws.write("third/Cargo.toml", &package("third", "[dev-dependencies]\nbase = { path = \"../base\" }\n"));
+    ws.write("third/src/lib.rs", "// x\n");
+    ws.lock();
+    ws.commit("a build script and a dev edge");
+    let env = every_call(&ws);
+    let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let calls = || fs::read_to_string(ws.root.join("calls")).unwrap();
+
+    let lib = "pub fn answer() -> u32 {\n    43\n}\n";
+    let cases: [Case<'_>; 6] = [
+        (
+            "a file",
+            &[("base/src/lib.rs", lib)],
+            0,
+            "clippy and test base: base/src/lib.rs changed\nclippy app: uses base\nclippy third: its tests use base\n",
+        ),
+        (
+            "one in no crate as well",
+            &[("base/src/lib.rs", lib), ("docs/a.md", "a\n")],
+            125,
+            "clippy and test base: base/src/lib.rs changed\nclippy app: uses base\nclippy third: its tests use base\n",
+        ),
+        (
+            "a feature that others share",
+            &[("base/Cargo.toml", &uses("base", "dep", ""))],
+            0,
+            "clippy and test base: base/Cargo.toml changed\nclippy app: uses base\nclippy third: its tests use base\n\
+             test app: uses dep through base; dep has other features now\n\
+             clippy and test lone: uses dep; dep has other features now\n\
+             test third: its tests use dep through base; dep has other features now\n",
+        ),
+        (
+            "a crate that takes the file of another",
+            &[("lone/src/lib.rs", "pub const X: &str = include_str!(\"../../app/README.md\");\n"), ("app/README.md", "more\n")],
+            0,
+            "clippy and test app: app/README.md changed\nclippy and test lone: lone/src/lib.rs changed\n",
+        ),
+        ("a file that nothing compiles", &[("lone/src/stray.rs", "")], 125, "clippy and test lone: lone/src/stray.rs changed\n"),
+        (
+            "a path crate that is no member",
+            &[("vendor/dep/src/lib.rs", "pub fn more() {}\npub fn loud() -> bool {\n    false\n}\n")],
+            125,
+            "clippy app: uses dep through base\nclippy base: uses dep\nclippy lone: uses dep\nclippy third: its tests use dep through base\n",
+        ),
+    ];
+    for (name, files, code, lines) in cases {
+        ws.reset();
+        drop(fs::remove_dir_all(&ws.target));
+        for (path, text) in files {
+            ws.write(path, text);
+        }
+        fs::write(ws.root.join("calls"), "").unwrap();
+        let before = ws.files();
+        let (planned, out, says) = ws.plan(".", &["main"], &env);
+        assert_eq!(out, lines, "{name}: {says}");
+        assert_eq!(planned, Some(if name == "a file that nothing compiles" { 0 } else { code }), "{name}: {says}");
+        assert!(says.contains("only a build tells the rest"), "{name}: {says}");
+        assert!(calls().lines().all(|call| call.starts_with("metadata ") || call.starts_with("tree ")), "{name}: {}", calls());
+        assert!(!ws.target.exists() && before == ws.files(), "{name}: it wrote something");
+
+        fs::write(ws.root.join("calls"), "").unwrap();
+        let (got, err) = ws.affected_with(".", &["main"], &env);
+        assert_eq!(got, Some(code), "{name}: {err}");
+        let mut run = BTreeMap::from([("clippy", BTreeSet::new()), ("test", BTreeSet::new())]);
+        for call in calls().lines() {
+            if let Some(crates) = run.get_mut(call.split(' ').next().unwrap()) {
+                let ids = call.split(" -p ").skip(1).map(|rest| rest.split(['#', ' ']).next().unwrap());
+                crates.extend(ids.map(|id| id.rsplit('/').next().unwrap().to_owned()));
+            }
+        }
+        assert_eq!(lists_of(&out), run, "{name}: {}", calls());
+    }
+}
+
+#[test]
+fn affected_plan_ends_like_no_pass_and_has_no_lines_without_a_plan() {
+    let ws = Ws::new("plan-codes");
+    ws.write("base/src/lib.rs", "this doesn't compile\n");
+    let (code, _, says) = ws.plan(".", &["main"], &[]);
+    assert_eq!(code, Some(0), "{says}");
+    assert!(last(&says).starts_with("one-unit: planned, nothing was checked: affected main: clippy 2, test 1, of 3 crates ("), "{says}");
+    ws.write("docs/a.md", "a\n");
+    let (code, _, says) = ws.plan(".", &["main", "--all-features"], &[]);
+    assert_eq!(code, Some(125), "{says}");
+    let end = "one-unit: can't tell, docs/a.md changed and no step covers it \
+               (planned, nothing was checked: affected main --all-features: clippy 2, test 1, of 3 crates)";
+    assert!(last(&says).starts_with(end), "{says}");
+    // A file that is gone and may still be named.
+    ws.reset();
+    ws.write("lone/src/lib.rs", "#[cfg(any())]\nmod old;\n");
+    ws.write("lone/src/old.rs", "");
+    ws.commit("old");
+    fs::remove_file(ws.dir.join("lone/src/old.rs")).unwrap();
+    let (code, out, says) = ws.plan(".", &["main"], &[]);
+    assert_eq!((code, out.as_str()), (Some(125), "clippy and test lone: lone/src/old.rs changed\n"), "{says}");
+    assert!(last(&says).contains("can't tell, lone/src/old.rs is gone and "), "{says}");
+
+    // Where a run stops before it builds, there is no plan.
+    ws.reset();
+    let (code, out, says) = ws.plan(".", &["main"], &[]);
+    assert_eq!((code, out.as_str()), (Some(125), ""), "{says}");
+    ws.write("docs/a.md", "a\n");
+    let (code, out, says) = ws.plan(".", &["main"], &[]);
+    assert_eq!((code, out.as_str()), (Some(125), ""), "{says}");
+    assert!(last(&says).contains("no changed file belongs to a crate"), "{says}");
+    let (code, out, says) = ws.plan(".", &["no-such-base"], &[]);
+    assert_eq!((code, out.as_str()), (Some(125), ""), "{says}");
+}
+
+/// Only the tests of `base` use what the lockfile changed, so `app`, which uses `base`, isn't linted for it. If the new version
+/// takes a feature away that `app` relied on, the features say so.
+#[test]
+fn affected_stops_at_a_dev_edge_from_the_lock_file_unless_a_feature_goes_past_it() {
+    let ws = Ws::with_shared("lock-dev");
+    let (dep, mid) = (ws.root.join("dep"), ws.root.join("mid"));
+    for (dir, lib) in [(&dep, "#[cfg(feature = \"more\")]\npub fn more() {}\n"), (&mid, "")] {
+        repository(dir, lib);
+    }
+    let on =
+        |name: &str, features: &str| format!("{name} = {{ git = \"file://{}/{name}\", features = [{features}] }}\n", ws.root.display());
+    let asks =
+        |features: &str, version: &str| package("mid", &format!("[dependencies]\n{}", on("dep", features))).replace("0.0.0", version);
+    publish(&dep, &package("dep", "[features]\nmore = []\n"));
+    publish(&mid, &asks("\"more\"", "1.0.0"));
+    ws.write("base/Cargo.toml", &package("base", &format!("[dev-dependencies]\n{}", on("mid", ""))));
+    ws.write("app/Cargo.toml", &package("app", &format!("[dependencies]\nbase = {{ path = \"../base\" }}\n{}", on("dep", ""))));
+    ws.write("app/src/lib.rs", "pub fn run() -> u32 {\n    dep::more();\n    base::answer()\n}\n");
+    ws.write("lone/Cargo.toml", &package("lone", ""));
+    ws.write("lone/src/lib.rs", "");
+    let cargo = |args: &[&str]| {
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        cmd.args(args).current_dir(&ws.dir).env("CARGO_HOME", ws.root.join("cargo-home"));
+        assert!(cmd.status().unwrap().success(), "cargo {args:?}");
+    };
+    cargo(&["generate-lockfile"]);
+    cargo(&["fetch"]);
+    ws.commit("by git");
+    assert!(ws.check_all_targets());
+
+    publish(&mid, &asks("\"more\"", "1.0.1"));
+    cargo(&["update", "mid"]);
+    assert!(ws.check_all_targets());
+    let (code, out, says) = ws.plan(".", &["main"], &[]);
+    assert_eq!(
+        (code, out.as_str()),
+        (Some(0), "clippy and test base: its tests use mid; mid 1.0.1 is different in Cargo.lock\n"),
+        "{says}"
+    );
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base ("), "{err}");
+
+    publish(&mid, &asks("", "1.0.2"));
+    cargo(&["update", "mid"]);
+    assert!(!ws.check_all_targets());
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app"), "{err}");
 }

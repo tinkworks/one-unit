@@ -1,6 +1,6 @@
 //! Which crates a change touches, from the resolved graph and the changed paths. No I/O.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::readers::Readers;
@@ -41,7 +41,14 @@ pub(crate) struct Narrowed {
     /// Those of the two whose whole effect is in `seeds`.
     pub(crate) files: Vec<PathBuf>,
     /// Nodes that are different although no file of ours in them changed. By index.
-    pub(crate) seeds: BTreeSet<usize>,
+    pub(crate) seeds: BTreeMap<usize, Seed>,
+}
+
+/// Which of the two says that a node is different.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seed {
+    Lock,
+    Manifest,
 }
 
 impl Narrowed {
@@ -54,7 +61,7 @@ impl Narrowed {
         if found.len() == packages.len() {
             self.files.push(path);
         }
-        self.seeds.extend(found);
+        self.seeds.extend(found.into_iter().map(|i| (i, Seed::Lock)));
     }
 
     /// The root `Cargo.toml` at `path` differs by these workspace dependencies, or by something that can't be told.
@@ -67,8 +74,9 @@ impl Narrowed {
                 if node.deps.iter().any(|dep| nodes[dep.to].krate.name == *name) {
                     used_here.insert(key);
                 }
-                self.seeds.insert(i);
-                self.seeds.extend((0..nodes.len()).filter(|&used| nodes[used].krate.name == *name));
+                for seed in (0..nodes.len()).filter(|&n| n == i || nodes[n].krate.name == *name) {
+                    self.seeds.entry(seed).or_insert(Seed::Manifest);
+                }
             }
         }
         // As in `lock`: nothing here checks one that nobody who lists it uses in the graph.
@@ -99,6 +107,36 @@ pub(crate) struct Read {
     pub(crate) edited: bool,
 }
 
+/// Why a member is in the plan: the first reason found, as it can have several.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// This changed path is in it, or it is below the path.
+    Changed(PathBuf),
+    /// Its `reads` name this changed path.
+    Reads(PathBuf),
+    /// Something in it leads to this changed file of another crate.
+    Names(PathBuf),
+    MayRead,
+    /// This file of its own may name one that is gone.
+    MayName(PathBuf),
+    /// What it uses, or what changed about it, in words.
+    Says(String),
+}
+
+impl Why {
+    /// In a few words, with paths as `shown` writes them.
+    pub(crate) fn text(&self, shown: impl Fn(&Path) -> String) -> String {
+        match self {
+            Self::Changed(path) => format!("{} changed", shown(path)),
+            Self::Reads(path) => format!("its `reads` cover {}, which changed", shown(path)),
+            Self::Names(path) => format!("names {}, which changed", shown(path)),
+            Self::MayRead => "may read a changed file of another crate".to_owned(),
+            Self::MayName(path) => format!("{} may name a deleted file", shown(path)),
+            Self::Says(text) => text.clone(),
+        }
+    }
+}
+
 /// What a change touches. Each list is sorted and has no duplicates.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -117,15 +155,24 @@ pub(crate) struct Plan {
     /// Changed `.rs` files of members, not ignored: clippy covers one only by compiling it.
     pub(crate) sources: Vec<PathBuf>,
     pub(crate) members: usize,
+    /// One for each of `changed` and `dependents`.
+    pub(crate) why: BTreeMap<Krate, Why>,
 }
 
 impl Plan {
+    /// What to run, in order, and for which crates. Clippy type-checks the dependents too, and in one run, so nothing is built a
+    /// second time for them.
+    pub(crate) fn steps(&self) -> [(&'static str, Vec<Krate>); 2] {
+        [("clippy", [&self.changed[..], &self.dependents].concat()), ("test", self.changed.clone())]
+    }
+
     /// Builds the members that hold one of `files` too, with clippy: a file of theirs may name one the change deleted.
     pub(crate) fn add_namers(&mut self, nodes: &[Node], files: &BTreeSet<PathBuf>) {
         let mut dependents: BTreeSet<Krate> = self.dependents.drain(..).collect();
-        for o in files.iter().filter_map(|f| owner(nodes, f)).filter(|&o| nodes[o].member) {
+        for (file, o) in files.iter().filter_map(|f| Some((f, owner(nodes, f)?))).filter(|&(_, o)| nodes[o].member) {
             if !self.changed.contains(&nodes[o].krate) {
                 dependents.insert(nodes[o].krate.clone());
+                self.why.entry(nodes[o].krate.clone()).or_insert_with(|| Why::MayName(file.clone()));
             }
         }
         self.dependents = dependents.into_iter().collect();
@@ -135,6 +182,12 @@ impl Plan {
     /// them. The ones that only may read one are built, and what rustc read says whether they did.
     pub(crate) fn add_readers(&mut self, nodes: &[Node], readers: &Readers) {
         let sure: BTreeSet<usize> = readers.sure.keys().copied().collect();
+        for (&i, files) in readers.sure.iter().filter(|(i, _)| nodes[**i].member) {
+            if let Some(file) = files.first().filter(|_| !self.changed.contains(&nodes[i].krate)) {
+                // Also when it was there as a dependent: this is why its tests run.
+                self.why.insert(nodes[i].krate.clone(), Why::Names(file.clone()));
+            }
+        }
         self.changed.extend(members(nodes, sure.clone()));
         self.changed.sort();
         self.changed.dedup();
@@ -145,8 +198,12 @@ impl Plan {
         self.path_crates.dedup();
         // One that is no member is built for who uses it.
         let outside = readers.may.iter().copied().filter(|&i| !nodes[i].member).collect();
-        let builds = &(&users_of(nodes, &sure) | &users_of(nodes, &outside)) | &readers.may;
-        self.dependents.extend(members(nodes, builds));
+        let users = ways(nodes, &(&sure | &outside));
+        for i in readers.may.iter().chain(users.keys()).copied().filter(|&i| nodes[i].member) {
+            let why = || users.get(&i).map_or(Why::MayRead, |way| Why::Says(way.text(nodes)));
+            self.why.entry(nodes[i].krate.clone()).or_insert_with(why);
+        }
+        self.dependents.extend(members(nodes, users.into_keys().chain(readers.may.iter().copied()).collect()));
         self.dependents.sort();
         self.dependents.dedup();
         self.dependents.retain(|k| !self.changed.contains(k));
@@ -170,7 +227,7 @@ const CONFIG: [&str; 4] = ["rust-toolchain", "rust-toolchain.toml", "clippy.toml
 /// A path that is a directory (a submodule, an embedded repository) touches every package below it.
 /// `manifests` are the directories above a changed path that hold a `Cargo.toml`.
 pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &Narrowed, manifests: &[PathBuf], lists: &Lists) -> Plan {
-    let mut touched = BTreeSet::new();
+    let mut touched = BTreeMap::new();
     let (mut wide, mut path_crates, mut outside) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut unloaded, mut sources) = (BTreeSet::new(), BTreeSet::new());
     for path in changed {
@@ -195,6 +252,7 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
             }
         }
         let mut covered = !hit.is_empty();
+        let own_hits = hit.len();
         for read in &lists.reads {
             let whole = path.starts_with(&read.path);
             // Git names only the directory of a submodule, so a file that nobody reads can have changed in it too.
@@ -203,8 +261,8 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
                 covered |= whole && !read.edited && !inner;
             }
         }
-        for &i in &hit {
-            touched.insert(i);
+        for (n, &i) in hit.iter().enumerate() {
+            touched.entry(i).or_insert_with(|| if n < own_hits { Why::Changed(path.clone()) } else { Why::Reads(path.clone()) });
             if !nodes[i].member {
                 path_crates.insert(path.clone());
             }
@@ -214,23 +272,63 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
         }
     }
 
-    touched.extend((&narrowed.seeds | &users_of(nodes, &narrowed.seeds)).into_iter().filter(|&i| nodes[i].member));
-    let dependents = &users_of(nodes, &touched) - &touched;
+    // Before the seeds and who uses them come in, which are all tested: whoever uses those by more than a dev edge is among them
+    // already. One that has only its tests from a seed is the same library as before for who uses it. If the seed gives another
+    // package a feature, the features tell.
+    let mut dependents = ways(nodes, &touched.keys().copied().collect());
+    let seeds: BTreeSet<usize> = narrowed.seeds.keys().copied().collect();
+    let at = |seed: Seed| if seed == Seed::Lock { "different in Cargo.lock" } else { "different in the root Cargo.toml" };
+    for (&i, &seed) in &narrowed.seeds {
+        touched.entry(i).or_insert_with(|| Why::Says(format!("what it uses is {}", at(seed))));
+    }
+    for (i, way) in ways(nodes, &seeds) {
+        touched.entry(i).or_insert_with(|| {
+            let (used, seed) = (&nodes[way.of], narrowed.seeds[&way.of]);
+            // A path crate's version says little, and one of a registry which of two it is.
+            let version = if used.dir.is_none() { format!(" {}", used.version) } else { String::new() };
+            Why::Says(format!("{}; {}{version} is {}", way.text(nodes), used.krate.name, at(seed)))
+        });
+    }
+    dependents.retain(|i, _| !touched.contains_key(i));
+    let changed = members(nodes, touched.keys().copied().collect());
+    let used = members(nodes, dependents.keys().copied().collect());
+    let why = touched.into_iter().chain(dependents.iter().map(|(&i, way)| (i, Why::Says(way.text(nodes)))));
+    let why = why.filter(|(i, _)| nodes[*i].member).map(|(i, why)| (nodes[i].krate.clone(), why)).collect();
 
     Plan {
-        changed: members(nodes, touched).into_iter().collect(),
-        dependents: members(nodes, dependents).into_iter().collect(),
+        changed: changed.into_iter().collect(),
+        dependents: used.into_iter().collect(),
         workspace_wide: wide.into_iter().collect(),
         path_crates: path_crates.into_iter().collect(),
         unloaded: unloaded.into_iter().collect(),
         outside: outside.into_iter().collect(),
         sources: sources.into_iter().collect(),
         members: nodes.iter().filter(|n| n.member).count(),
+        why,
     }
 }
 
-/// Users of these packages, and of those. A dev edge adds the user but is not followed.
-pub(crate) fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+/// How a package came to use one of some others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Way {
+    /// Which of them it is. By index.
+    pub(crate) of: usize,
+    /// The one on the way that it uses itself, or `of`.
+    through: usize,
+    /// Only its tests do.
+    dev: bool,
+}
+
+impl Way {
+    pub(crate) fn text(&self, nodes: &[Node]) -> String {
+        let name = |i: usize| &nodes[i].krate.name;
+        let through = if self.through == self.of { String::new() } else { format!(" through {}", name(self.through)) };
+        format!("{} {}{through}", if self.dev { "its tests use" } else { "uses" }, name(self.of))
+    }
+}
+
+/// Users of these packages, and of those, each with a shortest way. A dev edge adds the user but is not followed.
+pub(crate) fn ways(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeMap<usize, Way> {
     let mut users = vec![Vec::new(); nodes.len()];
     for (user, node) in nodes.iter().enumerate() {
         for dep in &node.deps {
@@ -238,17 +336,24 @@ pub(crate) fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize
         }
     }
     let mut expanded = used.clone();
-    let mut queue: Vec<usize> = used.iter().copied().collect();
-    let mut found = BTreeSet::new();
-    while let Some(used) = queue.pop() {
-        for &(user, dev) in &users[used] {
-            found.insert(user);
+    let mut queue: VecDeque<(usize, usize)> = used.iter().map(|&i| (i, i)).collect();
+    let mut found = BTreeMap::<usize, Way>::new();
+    while let Some((through, of)) = queue.pop_front() {
+        for &(user, dev) in &users[through] {
+            let way = found.entry(user).or_insert(Way { of, through, dev });
+            if way.dev && !dev {
+                *way = Way { of, through, dev };
+            }
             if !dev && expanded.insert(user) {
-                queue.push(user);
+                queue.push_back((user, of));
             }
         }
     }
     found
+}
+
+pub(crate) fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+    ways(nodes, used).into_keys().collect()
 }
 
 fn members(nodes: &[Node], set: BTreeSet<usize>) -> BTreeSet<Krate> {
@@ -402,6 +507,20 @@ mod tests {
     }
 
     #[test]
+    fn a_way_is_the_shortest_and_more_than_a_dev_edge_if_there_is_one() {
+        let nodes = members(&[
+            ("core", &[]),
+            ("mid", &[("core", false)]),
+            ("app", &[("mid", false), ("core", false)]),
+            ("both", &[("core", true), ("mid", false)]),
+            ("far", &[("both", true)]),
+        ]);
+        let ways = ways(&nodes, &BTreeSet::from([0]));
+        let text: Vec<String> = ways.values().map(|way| way.text(&nodes)).collect();
+        assert_eq!(text, ["uses core", "uses core", "uses core through mid", "its tests use core through both"]);
+    }
+
+    #[test]
     fn a_dev_cycle_ends() {
         let nodes = members(&[("a", &[("b", false)]), ("b", &[("a", true)]), ("c", &[("c2", false)]), ("c2", &[("c", false)])]);
         assert_eq!(names(&plan_of(&nodes, &["a/x"])), (vec!["a"], vec!["b"]));
@@ -545,8 +664,8 @@ mod tests {
             ("lone", Some("lone"), true, &[]),
         ]);
         let p = plan_of_lock(&nodes, &[("deep", "0.0.0")]);
-        // The dev edge is reached and not passed; its crate is then one that changed, with dependents.
-        assert_eq!(names(&p), (vec!["a", "tests-a", "uses-a"], vec!["uses-tests-a", "uses-that"]));
+        // The dev edge is reached and not passed: the library of `tests-a` is what it was.
+        assert_eq!(names(&p), (vec!["a", "tests-a", "uses-a"], vec![]));
         assert_eq!(p.unchecked().len(), 0, "no file of `mid` changed");
 
         let p = plan_of_lock(&nodes, &[("lone", "0.0.0")]);
@@ -565,6 +684,38 @@ mod tests {
         narrowed.lock(&nodes, "/w/Cargo.lock".into(), None);
         narrowed.manifest(&nodes, "/w/Cargo.toml".into(), None);
         assert_eq!(narrowed, Narrowed::default());
+    }
+
+    #[test]
+    fn a_dev_edge_to_what_the_lockfile_changed_tests_its_crate_and_stops() {
+        let specs: &[Spec<'_>] = &[
+            ("dep", None, false, &[]),
+            ("cli", Some("cli"), true, &[("dep", false)]),
+            ("ux", Some("ux"), true, &[("cli", true)]),
+            ("accounts", Some("accounts"), true, &[("ux", false)]),
+        ];
+        let p = plan_of_lock(&graph(specs), &[("dep", "0.0.0")]);
+        assert_eq!(names(&p), (vec!["cli", "ux"], vec![]));
+        let why = |p: &Plan| -> Vec<String> { p.why.values().map(|why| why.text(|f| f.display().to_string())).collect() };
+        assert_eq!(
+            why(&p),
+            ["uses dep; dep 0.0.0 is different in Cargo.lock", "its tests use dep through cli; dep 0.0.0 is different in Cargo.lock"]
+        );
+        // One that is itself in the lockfile's change, or has a changed file, is not the library it was.
+        let nodes = graph(specs);
+        assert_eq!(names(&plan_of_lock(&nodes, &[("dep", "0.0.0"), ("ux", "0.0.0")])).0, ["accounts", "cli", "ux"]);
+        let mut narrowed = Narrowed::default();
+        let lock = PathBuf::from("/w/Cargo.lock");
+        narrowed.lock(
+            &nodes,
+            lock.clone(),
+            Some(&[Locked { name: "dep".into(), version: "0.0.0".into(), source: Some("registry".into()) }]),
+        );
+        let p = plan(Path::new("/w"), &nodes, &[lock, "/w/ux/src/lib.rs".into()], &narrowed, &[], &Lists::default());
+        assert_eq!(names(&p), (vec!["cli", "ux"], vec!["accounts"]));
+        // By another edge as well, it goes on.
+        let nodes = graph(&[specs[0], specs[1], ("ux", Some("ux"), true, &[("cli", true), ("dep", false)]), specs[3]]);
+        assert_eq!(names(&plan_of_lock(&nodes, &[("dep", "0.0.0")])).0, ["accounts", "cli", "ux"]);
     }
 
     #[test]
