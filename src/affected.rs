@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::readers::Readers;
 use one_unit::deps::{self, Features, Locked};
 
 /// What to call a package, and what to call it to cargo: two packages in one graph can share a name.
@@ -130,6 +131,27 @@ impl Plan {
         self.dependents = dependents.into_iter().collect();
     }
 
+    /// Counts the members that read a changed file of another crate as changed: clippy and their tests, and clippy for who uses
+    /// them. The ones that only may read one are built, and what rustc read says whether they did.
+    pub(crate) fn add_readers(&mut self, nodes: &[Node], readers: &Readers) {
+        let sure: BTreeSet<usize> = readers.sure.keys().copied().collect();
+        self.changed.extend(members(nodes, sure.clone()));
+        self.changed.sort();
+        self.changed.dedup();
+        // Nothing runs the tests of one that is no member.
+        let others = readers.sure.iter().filter(|(i, _)| !nodes[**i].member).flat_map(|(_, files)| files);
+        self.path_crates.extend(others.cloned());
+        self.path_crates.sort();
+        self.path_crates.dedup();
+        // One that is no member is built for who uses it.
+        let outside = readers.may.iter().copied().filter(|&i| !nodes[i].member).collect();
+        let builds = &(&users_of(nodes, &sure) | &users_of(nodes, &outside)) | &readers.may;
+        self.dependents.extend(members(nodes, builds));
+        self.dependents.sort();
+        self.dependents.dedup();
+        self.dependents.retain(|k| !self.changed.contains(k));
+    }
+
     /// What a passing run still doesn't vouch for.
     pub(crate) fn unchecked(&self) -> Vec<&Path> {
         let mut files: BTreeSet<&Path> = self.path_crates.iter().chain(&self.unloaded).chain(&self.outside).map(PathBuf::as_path).collect();
@@ -208,7 +230,7 @@ pub(crate) fn plan(root: &Path, nodes: &[Node], changed: &[PathBuf], narrowed: &
 }
 
 /// Users of these packages, and of those. A dev edge adds the user but is not followed.
-fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
+pub(crate) fn users_of(nodes: &[Node], used: &BTreeSet<usize>) -> BTreeSet<usize> {
     let mut users = vec![Vec::new(); nodes.len()];
     for (user, node) in nodes.iter().enumerate() {
         for dep in &node.deps {
@@ -246,7 +268,7 @@ pub(crate) fn who_uses(nodes: &[Node], packages: &BTreeSet<usize>) -> BTreeSet<K
 }
 
 /// The package whose directory is the deepest one containing `path`.
-fn owner(nodes: &[Node], path: &Path) -> Option<usize> {
+pub(crate) fn owner(nodes: &[Node], path: &Path) -> Option<usize> {
     (0..nodes.len())
         .filter(|&i| nodes[i].dir.as_ref().is_some_and(|d| path.starts_with(d)))
         .max_by_key(|&i| nodes[i].dir.as_ref().map_or(0, |d| d.components().count()))

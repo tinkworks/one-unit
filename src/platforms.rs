@@ -1046,7 +1046,7 @@ fn is_ident(b: u8) -> bool {
 
 /// Rust's blanks that [`skip_space`] doesn't take for one, and that [`is_ident`] would take for a letter, as spaces: a
 /// vertical tab, U+0085, U+200E, U+200F, U+2028 and U+2029.
-fn blank_spaces(code: &mut [u8]) {
+pub(crate) fn blank_spaces(code: &mut [u8]) {
     for i in 0..code.len() {
         let len = match code[i..] {
             [0x0B, ..] => 1,
@@ -1059,7 +1059,7 @@ fn blank_spaces(code: &mut [u8]) {
 }
 
 /// A module's name at `at`, a raw identifier (`r#type`) without its prefix, and how many bytes it takes.
-fn mod_name(bytes: &[u8], at: usize) -> (&str, usize) {
+pub(crate) fn mod_name(bytes: &[u8], at: usize) -> (&str, usize) {
     let name = ident(bytes, at);
     if name == "r" && bytes.get(at + 1) == Some(&b'#') {
         let raw = ident(bytes, at + 2);
@@ -1071,12 +1071,12 @@ fn mod_name(bytes: &[u8], at: usize) -> (&str, usize) {
 }
 
 /// The identifier at `at`, or `""`.
-fn ident(bytes: &[u8], at: usize) -> &str {
+pub(crate) fn ident(bytes: &[u8], at: usize) -> &str {
     let end = bytes[at.min(bytes.len())..].iter().position(|&b| !is_ident(b)).map_or(bytes.len(), |n| at + n);
     std::str::from_utf8(&bytes[at.min(end)..end]).unwrap_or("")
 }
 
-fn skip_space(bytes: &[u8], mut at: usize) -> usize {
+pub(crate) fn skip_space(bytes: &[u8], mut at: usize) -> usize {
     while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
         at += 1;
     }
@@ -1101,7 +1101,7 @@ fn wrote(path: &str) -> Vec<&str> {
 }
 
 /// Where `word` is in `code`, as a whole identifier.
-fn words(code: &[u8], word: &str) -> Vec<usize> {
+pub(crate) fn words(code: &[u8], word: &str) -> Vec<usize> {
     let mut found = Vec::new();
     let mut i = 0;
     while let Some(at) = find(code, i, word.as_bytes()) {
@@ -1114,7 +1114,7 @@ fn words(code: &[u8], word: &str) -> Vec<usize> {
 }
 
 /// Whether `at` is in a `use` declaration, and if so whether it is `pub` (in any form).
-fn use_of(code: &[u8], at: usize) -> Option<bool> {
+pub(crate) fn use_of(code: &[u8], at: usize) -> Option<bool> {
     // The nearest `use` before it whose `;` is after it. `use<T>` is a bound (`impl X + use<T>`).
     let declares = |u: usize| u < at && code.get(skip_space(code, u + 3)) != Some(&b'<');
     let start = words(code, "use").into_iter().rfind(|&u| declares(u))?;
@@ -1137,11 +1137,11 @@ fn use_of(code: &[u8], at: usize) -> Option<bool> {
 }
 
 /// Tokens that a macro gets: between the brackets at `open` and before `shut`.
-struct Tokens {
-    open: usize,
-    shut: usize,
+pub(crate) struct Tokens {
+    pub(crate) open: usize,
+    pub(crate) shut: usize,
     /// The body of a `macro_rules!`.
-    rules: bool,
+    pub(crate) rules: bool,
 }
 
 /// Whether the include at `at`, `len` long, is a whole call (`include_str!(...)`) that the `macro_rules!` whose body opens
@@ -1200,9 +1200,12 @@ fn written_call(code: &[u8], body: usize, at: usize, len: usize) -> bool {
 /// Where a macro gets tokens in `code`, each between its brackets: what a `!` and a bracket start, whatever is before
 /// them (`name!(...)`, `$($name)::+!(...)`), the body of a `macro_rules!`, and an attribute (`#[name(...)]`) but
 /// `#[doc = ...]`, which only rustc reads.
-fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
+pub(crate) fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
     let mut tokens = Vec::new();
     for (mark, &b) in code.iter().enumerate() {
+        if b != b'!' && b != b'#' {
+            continue;
+        }
         let mut at = skip_space(code, mark + 1);
         let mut rules = false;
         if b == b'!' {
@@ -1210,7 +1213,7 @@ fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
             if before.ends_with(b"#") {
                 continue;
             }
-            if before.ends_with(b"macro_rules") {
+            if before.strip_suffix(b"macro_rules").is_some_and(|b| b.last().is_none_or(|&b| !is_ident(b))) {
                 rules = true;
                 // Its name, or the `$name` of a macro that writes it.
                 at = skip_space(code, at + usize::from(code.get(at) == Some(&b'$')));
@@ -1238,7 +1241,7 @@ fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
 }
 
 /// Where the string of each `path = "..."` in an attribute starts: its opening quote in `code`.
-fn path_values(code: &[u8]) -> Vec<usize> {
+pub(crate) fn path_values(code: &[u8]) -> Vec<usize> {
     let mut found = Vec::new();
     for at in words(code, "path") {
         let eq = skip_space(code, at + 4);
@@ -1291,7 +1294,7 @@ fn find(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 }
 
 /// Just past the bracket that closes the one at `at`, in code whose strings are blank.
-fn close(bytes: &[u8], at: usize, open: u8, shut: u8) -> usize {
+pub(crate) fn close(bytes: &[u8], at: usize, open: u8, shut: u8) -> usize {
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(at) {
         if b == open {
@@ -1332,7 +1335,7 @@ fn split_top(text: &str) -> Vec<&str> {
 
 /// The file twice, each the same length with newlines kept: comments blank in both, and in the second the insides of
 /// strings and character literals blank too, so a search of it finds only code.
-fn lex(src: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn lex(src: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let n = src.len();
     let mut clean = src.to_vec();
     let mut code = src.to_vec();
@@ -1424,7 +1427,7 @@ fn lex(src: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// Whether the `r` at `at` starts a raw string: `r"`, `r#"`, `br"`, `cr"`, not the end of a name.
-fn raw_start(src: &[u8], at: usize) -> bool {
+pub(crate) fn raw_start(src: &[u8], at: usize) -> bool {
     let hashes = src[at + 1..].iter().take_while(|&&b| b == b'#').count();
     if src.get(at + 1 + hashes) != Some(&b'"') {
         return false;
@@ -1862,6 +1865,14 @@ version = "0.1.0"
             assert!(leads(call, "/w/b.txt"), "{call}");
         }
         assert!(Names::of(&format!("call! {{ {} }}", body("include_str!(\"a.txt\")"))).path("/w/b.txt"));
+    }
+
+    /// The blanks that a string of 20 MB leaves are passed over once, not once for each of them.
+    #[test]
+    fn a_long_run_of_blanks_takes_one_pass() {
+        let mut code = vec![b' '; 20_000_000];
+        code.extend_from_slice(b"call!(x)");
+        assert_eq!(macro_tokens(&code).len(), 1);
     }
 
     /// An include's name put anywhere among random tokens that a macro gets is counted, and without it they are not.

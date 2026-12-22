@@ -321,12 +321,26 @@ pub(crate) fn merge_base(top: &Path, base: &str) -> anyhow::Result<String> {
 /// Every path that differs from `merge_base`, in the working tree or not tracked yet, joined to `top` and
 /// sorted. A deleted file has no real path to canonicalize.
 pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<PathBuf>> {
+    changed(top, merge_base, || untracked(top, "."))
+}
+
+/// The files that git neither tracks nor ignores: `what` in `dir`, or all below it for `.`.
+pub(crate) fn untracked(dir: &Path, what: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let listed = git_bytes(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", what])?;
+    Ok(paths(&listed)?.into_iter().map(|p| dir.join(p)).collect())
+}
+
+/// [`changed_files`], with what `untracked` says of those, asked after git compared the others.
+pub(crate) fn changed(
+    top: &Path,
+    merge_base: &str,
+    untracked: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let tracked = git_bytes(
         top,
         &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "--no-relative", "--no-ext-diff", merge_base, "--"],
     )?;
-    let untracked = git_bytes(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().chain(paths(&untracked)?).map(|p| top.join(p)).collect();
+    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().map(|p| top.join(p)).chain(untracked()?).collect();
     files.sort();
     files.dedup();
     Ok(files)
@@ -488,6 +502,12 @@ pub(crate) fn unread(root: &Path, sources: &[PathBuf], artifacts: &[&Artifact]) 
     unread
 }
 
+/// The files that rustc read for this artifact, as its dep-info has them, and none if that can't be found or read.
+pub(crate) fn reads(root: &Path, artifact: &Artifact) -> Vec<PathBuf> {
+    let dep_infos = artifact.files.iter().flat_map(|f| depinfo::paths(f));
+    dep_infos.flat_map(|d| depinfo::sources(&fs::read_to_string(d).unwrap_or_default(), root)).collect()
+}
+
 /// Why a file [`gone_but_named`] finds is no pass.
 pub(crate) const GONE: &str =
     "is gone and a `mod`, `#[path]`, include, build script, manifest or symlink may still name it behind a cfg that is off";
@@ -520,7 +540,7 @@ pub(crate) struct Gone {
 /// On a disk that ignores case, names are compared in lower case, and a UTF-8 name that isn't ASCII may be named by any.
 /// Git finds the files that hold a name, so each is read once and only those are. A file it can't read may name any.
 /// `changed` is the whole change, for the manifests it deleted.
-pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -> anyhow::Result<Gone> {
+pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], listed: &Listed) -> anyhow::Result<Gone> {
     let gone: Vec<&Path> = files.iter().copied().filter(|f| matches!(f.try_exists(), Ok(false))).collect();
     let mut found = Gone::default();
     if gone.is_empty() {
@@ -532,7 +552,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     let is_crate = |d: &Path| d.join("Cargo.toml").is_file() || deleted_manifests.contains(d);
     let crate_of = |f: &Path| f.ancestors().skip(1).take_while(|d| d.starts_with(top)).find(|d| is_crate(d)).map(Path::to_owned);
 
-    let ignored = ignored(top)?;
+    let Listed { links, ignored, .. } = listed;
     // Any include, whatever follows it on its line or the next: `Names::of` reads its tokens, so a path or a macro's `$name`
     // on another line of the call still counts. Any `path =`, for a `#[path]` to a directory.
     let mut patterns: BTreeSet<String> =
@@ -595,8 +615,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
         read.extend(names(f, &none).map(|n| (f.clone(), n)));
     }
     let home = |f: &Path| crate_of(f).unwrap_or_else(|| top.to_owned());
-    read_by_alias(&ignored, case, home, names, &mut read, &mut anywhere)?;
-    let links = symlinks(top)?;
+    read_by_alias(ignored, case, home, names, &mut read, &mut anywhere)?;
 
     for g in gone {
         // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
@@ -624,8 +643,46 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     Ok(found)
 }
 
+/// Files that can say who reads another one.
+pub(crate) struct Listed {
+    /// The Rust files that git knows and the untracked ones.
+    pub(crate) rust: BTreeSet<PathBuf>,
+    /// The symlinks, tracked, untracked or ignored with a name in `.rs`, with the path each leads to (lower case where the disk
+    /// ignores case).
+    pub(crate) links: Vec<(PathBuf, PathBuf)>,
+    /// The Rust files that git ignores.
+    pub(crate) ignored: Vec<PathBuf>,
+}
+
+impl Listed {
+    /// `tracked` is what [`tracked`] says, and each untracked file is in `changed`.
+    pub(crate) fn new(top: &Path, tracked: Vec<(PathBuf, bool)>, changed: &[PathBuf], ignored: Vec<PathBuf>) -> Listed {
+        let mut all: BTreeMap<PathBuf, bool> = changed.iter().map(|f| (f.clone(), f.is_symlink())).collect();
+        all.extend(tracked);
+        let links = all.iter().filter(|(_, link)| **link).map(|(file, _)| file);
+        let links = symlinks(top, links.chain(ignored.iter().filter(|f| f.is_symlink())));
+        let rust = all.into_keys().filter(|f| f.extension().is_some_and(|e| e == "rs")).collect();
+        Listed { rust, links, ignored }
+    }
+}
+
+/// The Rust files and the symlinks that git tracks below `top`, each with whether it is one.
+pub(crate) fn tracked(top: &Path) -> anyhow::Result<Vec<(PathBuf, bool)>> {
+    let staged = git_bytes(top, &["ls-files", "-z", "--stage"])?;
+    let mut files = Vec::new();
+    // `<mode> <object> <stage>\t<path>`: 120000 is a symlink.
+    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t').context("can't read what `git ls-files --stage` says")?;
+        let (link, name) = (entry.starts_with(b"120000 "), &entry[tab + 1..]);
+        if link || name.ends_with(b".rs") {
+            files.push((top.join(path(name)?), link));
+        }
+    }
+    Ok(files)
+}
+
 /// The Rust files below `top` that git ignores.
-fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // A directory that is ignored whole, such as `target/`, git names without its files: each is looked
     // into, but not where cargo builds or npm installs.
     let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
@@ -679,42 +736,36 @@ fn read_by_alias(
 }
 
 /// Whether the disk `top` is on finds a name in another case.
-fn case_blind(top: &Path) -> bool {
+pub(crate) fn case_blind(top: &Path) -> bool {
     let git = top.join(".git");
     git.exists() && top.join(".GIT").exists()
 }
 
-/// The symlinks below `top`, tracked and untracked, with the path each leads to (lower case where the disk ignores case).
-fn symlinks(top: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-    let mut links = Vec::new();
-    // `<mode> <object> <stage>\t<path>`: 120000 is a symlink.
-    let staged = git_bytes(top, &["ls-files", "-z", "--stage"])?;
-    for entry in staged.split(|b| *b == 0).filter(|e| e.starts_with(b"120000 ")) {
-        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-            links.push(top.join(path(&entry[tab + 1..])?));
-        }
-    }
-    let untracked = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--exclude-standard"])?)?;
-    links.extend(untracked.into_iter().map(|f| top.join(f)).filter(|f| f.is_symlink()));
+/// Where each of `links` leads, for those that still are links.
+fn symlinks<'a>(top: &Path, links: impl Iterator<Item = &'a PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let blind = case_blind(top);
     let mut found = Vec::new();
     for link in links {
-        let (Ok(to), Some(parent)) = (fs::read_link(&link), link.parent()) else { continue };
+        let (Ok(to), Some(parent)) = (fs::read_link(link), link.parent()) else { continue };
         let Ok(parent) = parent.canonicalize() else { continue };
-        let mut at = PathBuf::new();
-        for part in parent.join(to).components() {
-            match part {
-                Component::ParentDir => {
-                    at.pop();
-                }
-                Component::CurDir => {}
-                other => at.push(other),
-            }
-        }
+        let at = normal(&parent.join(to));
         let at = if blind { PathBuf::from(at.to_string_lossy().to_lowercase()) } else { at };
-        found.push((link, at));
+        found.push((link.clone(), at));
     }
-    Ok(found)
+    found
+}
+
+/// `path` without its `.`s and `..`s, whatever is a symlink on its way.
+pub(crate) fn normal(path: &Path) -> PathBuf {
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(at.pop()),
+            Component::CurDir => {}
+            other => at.push(other),
+        }
+    }
+    at
 }
 
 /// The module a Rust file is: its stem, or for a `mod.rs` its directory's name.
@@ -932,8 +983,19 @@ pub(crate) struct Workspace {
     ignore: Vec<String>,
     /// The list of each package that has one, by index and from its directory.
     reads: Vec<(usize, Vec<String>)>,
+    /// The root file of each target of each package by path.
+    pub(crate) roots: Vec<Root>,
     pub(crate) host: String,
     pub(crate) all_features: bool,
+}
+
+/// A target's root file, as cargo resolves the manifest.
+pub(crate) struct Root {
+    /// Index of its package's node.
+    pub(crate) node: usize,
+    pub(crate) file: PathBuf,
+    /// Whether it is the build script.
+    pub(crate) script: bool,
 }
 
 impl Workspace {
@@ -1023,6 +1085,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
     let mut reads = Vec::new();
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();
+    let mut roots = Vec::new();
     let mut index = HashMap::new();
     for package in meta["packages"].as_array().with_context(lacks)? {
         let id = text(package, "id")?;
@@ -1046,6 +1109,12 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
                 let name = text(dep, "name")?;
                 lists.push((dep["rename"].as_str().unwrap_or(&name).to_owned(), name));
             }
+            for target in package["targets"].as_array().with_context(lacks)? {
+                let file = normal(Path::new(&text(target, "src_path")?));
+                // One that is gone has no real path of its own, and its directory can have one.
+                let real = file.parent().zip(file.file_name()).and_then(|(dir, name)| Some(dir.canonicalize().ok()?.join(name)));
+                roots.push(Root { node: nodes.len(), file: real.unwrap_or(file), script: target["kind"][0] == "custom-build" });
+            }
         }
         nodes.push(Node {
             krate: Krate { name: text(package, "name")?, id },
@@ -1066,5 +1135,5 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
             nodes[from].deps.push(Dep { to, dev });
         }
     }
-    Ok(Workspace { root, nodes, ignore, reads, host: host.to_owned(), all_features })
+    Ok(Workspace { root, nodes, ignore, reads, roots, host: host.to_owned(), all_features })
 }

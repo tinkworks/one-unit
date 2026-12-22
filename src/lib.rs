@@ -5,9 +5,11 @@
 //! - [`platforms`]: which crates of a workspace can behave differently on one target than on another, from their
 //!   manifests and sources.
 //! - [`mod@cfg`]: `cfg` predicates and their value on a target.
+//! - [`named`]: which files a Rust file can read from another crate's directory.
 //! - [`deps`]: which packages a change to `Cargo.lock` or the root `Cargo.toml` is about.
 
 pub mod cfg;
 pub mod deps;
+pub mod named;
 pub mod platforms;
 pub mod reach;

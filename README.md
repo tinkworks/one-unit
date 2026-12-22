@@ -254,16 +254,21 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   anything. A crate whose file may name it is linted too, and one that still may after that is named as gone, since
   the build that turns that `cfg` on is broken. A build script is seen only when one string holds the file's name:
   one that builds the name from pieces (`join("data").with_extension("txt")`), reads it from the environment or
-  lists a directory isn't seen. An include is among a macro's tokens when its name is anywhere in a macro call's
+  lists a directory isn't seen here, but the crate of one that may reach the file is linted, as
+  [below](#files-of-another-crate). An include is among a macro's tokens when its name is anywhere in a macro call's
   brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
   name there counts too, and so does a whole `include_str!("x")` in a call's brackets. If such a file also has a `$` in
   its code, as each `macro_rules!` with an argument has, it may name any file. A whole include that the body of a
   `macro_rules!` writes itself is read as one outside a macro: a `$` in its path may be anything, one elsewhere in the
   file doesn't matter. A name that a private `use` gives an include
-  (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same. Not seen: a file
-  of that crate in another crate's directory (`#[path]`) that uses the name, a macro in another file that puts its
-  own path into the include it is handed, and outside a macro an include whose path another macro gives
-  (`include_str!(path!())`).
+  (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same. A crate that reads
+  such a file as [below](#files-of-another-crate) is linted too, so an include that is compiled fails there. Not seen,
+  when a `cfg` turns the code off: a file of that crate in another crate's directory (`#[path]`) that uses the name, a
+  macro in another file that puts its own path into the include it is handed, and outside a macro an include whose path
+  another macro gives (`include_str!(path!())`).
+- a file of another crate that an include, a `#[path]` or a manifest names, when rustc didn't read it for that crate (not when a
+  macro is handed the path or puts it together); or that a build script names without telling cargo to watch it. See
+  [Files of another crate](#files-of-another-crate).
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
   dependency that is off, vendored sources, a crate the change deleted or moved. The member is checked.
@@ -307,6 +312,36 @@ vendored crate, as your checkout no longer has the old version.
 
 It is a fast check before CI, not a replacement for it.
 
+### Files of another crate
+
+A crate that takes a changed or deleted file from another crate's directory counts as changed: clippy and its tests run, and its
+users are linted, also one below a path that `--ignore` names, as that is about the changed files. That is any crate with
+
+- a string that leads to the file from the directory of the source file or of its package, whoever reads it: `include!`,
+  `include_str!`, `include_bytes!`, `#[path]`, a macro, a test that opens it. In `format!("{dir}/../x")` the variable is taken for
+  the package's directory. Of a proc macro's file, cargo may still have the old expansion, and passes;
+- a `path` or `build` in its `Cargo.toml`, or a symlink, that leads to it. A symlink beside its `Cargo.toml` to a license, notice,
+  readme or changelog, by its name (with no extension, `.md` or `.txt`), counts only when a string names it;
+- a `#[path]`, `include!`, manifest or symlink to a Rust file that reads the changed one in turn;
+- a build script with its name in a string, or that of a directory above it, in the script or in a module of it.
+
+Some crates only may read the file, and these are linted. Their tests run when rustc says that it read the file, or a
+Rust file with a string that leads to it, or when cargo watches it for the build script (`cargo::rerun-if-changed`, or any file
+below the package if the script prints no `rerun-if-` line), or when that can't be read:
+
+- one with an include whose path can't be read (`include_str!($p)`, a variable, a name that a `use` gives it) or goes up again
+  from a directory (`link/../x`), and the crates that use it too if a macro has the include;
+- one that takes a Rust file, when the changed file can be a module of that;
+- one whose build script goes up to a path that it puts together (`..`, `parent()`, `ancestors()` or `pop()`), or has the file
+  below its package's directory, as a package at the root has.
+
+Not seen: a test that puts the path together (`dir.join("..").join("a/x")`), lists a directory, or gets the path of its readme or
+license from cargo (`CARGO_PKG_README`); a string in a Rust file that a crate at another depth takes, read from that crate's
+directory; a build script that gets the path from the environment or another program, or from a function in another crate that
+puts it together. Nor one that puts it together and watches nothing, where cargo has an old run of it: name the file in the
+crate's `reads`. Of the symlinks, not one that leads out of the repository, nor one that git ignores unless its name ends in `.rs`.
+When more than 10,000 paths lead to a changed file through symlinks, the answer is 125.
+
 ### Lists in Cargo.toml
 
 ```toml
@@ -342,8 +377,9 @@ What a list can't do:
 A program that has a change's files only as text, with no checkout, no git and no cargo, such as a server that reads them
 through GitHub's API, can ask `one_unit::reach::reach(lock, old_lock, packages, changed)`: the root `Cargo.lock` after
 and before the change, each package by path with its directory, and the changed paths. It answers the changed crates and
-their dependents, or `Reach::Everything` with the reason, which is 125. It knows less than `affected`, so it answers wider,
-never narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to a `Cargo.toml`
+their dependents, or `Reach::Everything` with the reason, which is 125. It doesn't see the sources, so a crate that
+[takes a file of another](#files-of-another-crate) needs it in its `reads`. Else it answers wider than `affected`, never
+narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, and any change to a `Cargo.toml`
 (a package's can turn on features of a dependency the others share), or to a file in no crate, is every crate.
 `one_unit::reach::reach_reading(lock, old_lock, packages, manifests, changed)` takes each package's `Cargo.toml` as
 text too, for its `reads`: a change to a file another crate reads reaches that crate, as in `affected`. `reach` alone
@@ -480,9 +516,10 @@ git bisect run one-unit test rb::e2e serves_http
   there while a feature is off. The features it compares are those of a build with tests. What breaks only in one without
   them, because a dev-dependency asked for the feature, isn't noticed. Nor is a member that a changed feature breaks only
   together with a feature that a crate outside those steps asks for.
-- `affected` doesn't trace a file a crate compiles or reads from another crate's directory (`include_str!`,
-  `#[path]`, a symlink, a test that opens a file): changing the target doesn't count as changing the crate, unless the
-  crate's `reads` names it.
+- `affected` finds who reads a changed file of another crate from what the sources say (see
+  [Files of another crate](#files-of-another-crate)). That section
+  lists what isn't seen. Nor is what a crate that cargo didn't load reads, or a macro by a path it makes itself (a proc macro,
+  or one of a registry crate). Name such a file in the crate's `reads`.
   Git names a changed submodule, not the files in it: one inside a member's directory, or with a member in it,
   can hide a crate or a file that nothing checked, or a feature that changed.
 - `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in

@@ -1,8 +1,9 @@
 //! Which crates of a workspace a change reaches, from the change's paths, `Cargo.lock` and where each package by path
 //! is. No I/O: for a caller that reads a repository through an API and has no checkout, no cargo and no git.
 //!
-//! It answers from less than `one-unit affected`, which asks cargo for the resolved graph, so it answers wider, never
-//! narrower:
+//! It answers from less than `one-unit affected`, which asks cargo for the resolved graph, so it answers wider, but for one
+//! thing: it doesn't see the sources, so a crate that takes a changed file from another one's directory (`include_str!`,
+//! `#[path]`, a symlink, a build script) is missing, unless its `reads` names the file.
 //!
 //! - `Cargo.lock` doesn't say which edges are dev-dependencies, so every edge is followed: a crate that uses a changed
 //!   crate only in its tests is a dependent, and so are its users.

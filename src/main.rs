@@ -9,6 +9,7 @@ mod list;
 mod prepush;
 mod proc;
 mod range;
+mod readers;
 mod repo;
 mod run;
 mod rustdoc;
@@ -16,7 +17,7 @@ mod sha256;
 mod stress;
 mod unit;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{BufRead, BufReader, PipeReader, Write};
@@ -34,6 +35,7 @@ use affected::Krate;
 use depinfo::Artifact;
 use one_unit::deps::Features;
 use range::Range;
+use readers::{Readers, Sources};
 use repo::Workspace;
 use unit::{Extra, Tally, Tests, Unit, Verdict};
 
@@ -528,16 +530,27 @@ fn package_id(package: &str) -> anyhow::Result<Option<String>> {
     Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_owned()))
 }
 
+/// What cargo made, now or before.
+#[derive(Default)]
+struct Built {
+    artifacts: Vec<Artifact>,
+    /// The build scripts that ran, as [`depinfo::script`] reads them.
+    scripts: Vec<(String, [PathBuf; 2])>,
+}
+
 /// Runs cargo and returns what it compiled, now or before. The user sees what they would without the JSON: what cargo
 /// says on stderr, and on stdout what a macro printed.
-fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
+fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Built)> {
     let mut child = cmd.stdout(Stdio::piped()).spawn().context("start cargo")?;
-    let read = |child: &mut Child| -> anyhow::Result<Vec<Artifact>> {
-        let mut artifacts = Vec::new();
+    let read = |child: &mut Child| -> anyhow::Result<Built> {
+        let mut built = Built::default();
         for line in BufReader::new(child.stdout.take().context("cargo's output")?).split(b'\n') {
             let mut line = line?;
             match serde_json::from_slice::<serde_json::Value>(&line) {
-                Ok(message) if message["reason"].is_string() => artifacts.extend(depinfo::artifact(&message)),
+                Ok(message) if message["reason"].is_string() => {
+                    built.artifacts.extend(depinfo::artifact(&message));
+                    built.scripts.extend(depinfo::script(&message));
+                }
                 _ => {
                     line.push(b'\n');
                     // Nobody reading it doesn't change the answer, and cargo still has to finish.
@@ -545,10 +558,10 @@ fn compile(mut cmd: Command) -> anyhow::Result<(ExitStatus, Vec<Artifact>)> {
                 }
             }
         }
-        Ok(artifacts)
+        Ok(built)
     };
     match read(&mut child) {
-        Ok(artifacts) => Ok((child.wait()?, artifacts)),
+        Ok(built) => Ok((child.wait()?, built)),
         Err(e) => {
             // Not left running after we are gone.
             drop(child.kill());
@@ -675,6 +688,19 @@ fn recheck(
     Ok(Some((Verdict::Passed, format!("clippy and test {}{with}", names(&shared)))))
 }
 
+/// `path` past its symlinks, if it is there.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| repo::normal(path))
+}
+
+/// Whether cargo watches one of `files` for the build script of the package in `dir`, by what that `printed`. None if that can't
+/// be read.
+fn watches(dir: &Path, printed: &[PathBuf; 2], files: &[&Path]) -> Option<bool> {
+    let text = printed.iter().find_map(|f| std::fs::read(f).ok())?;
+    let watched: Vec<PathBuf> = depinfo::watched(&String::from_utf8_lossy(&text)).iter().map(|path| real(&dir.join(path))).collect();
+    Some(files.iter().map(|f| real(f)).any(|file| watched.iter().any(|w| file.starts_with(w))))
+}
+
 /// The change since a base, and what it touches.
 struct Change {
     top: PathBuf,
@@ -685,25 +711,159 @@ struct Change {
     plan: affected::Plan,
     /// The deleted files that a Rust file may still name.
     gone: repo::Gone,
+    /// Who reads one of the files that are still there from another crate, or through a symlink.
+    readers: Readers,
 }
 
 impl Change {
     /// In the graph with all features if `all_features`, for this platform and `platforms`.
     fn since(base: &str, ignore: &[String], all_features: bool, platforms: &[String]) -> anyhow::Result<Self> {
         let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
-        // First: resolving can rewrite `Cargo.lock`, which is then a change.
-        let workspace = repo::workspace(&top, all_features, platforms)?;
+        // Git walks the whole checkout for the untracked files and again for the ignored ones, so that goes on beside the rest.
+        let (workspace, merge_base, files, listed) = std::thread::scope(|scope| {
+            let panicked = |_| anyhow::anyhow!("listing the files panicked");
+            let listing = scope.spawn(|| anyhow::Ok((repo::tracked(&top)?, repo::ignored(&top)?)));
+            let untracked = scope.spawn(|| repo::untracked(&top, "."));
+            // Before git compares: resolving can rewrite `Cargo.lock`, which is then a change, or make it.
+            let workspace = repo::workspace(&top, all_features, platforms)?;
+            let merge_base = repo::merge_base(&top, base)?;
+            let lock = if workspace.root.starts_with(&top) { repo::untracked(&workspace.root, "Cargo.lock")? } else { Vec::new() };
+            let files = repo::changed(&top, &merge_base, || Ok([untracked.join().map_err(panicked)??, lock].concat()))?;
+            let (tracked, ignored) = listing.join().map_err(panicked)??;
+            let listed = repo::Listed::new(&top, tracked, &files, ignored);
+            anyhow::Ok((workspace, merge_base, files, listed))
+        })?;
         let (root, nodes) = (&workspace.root, &workspace.nodes);
-        let merge_base = repo::merge_base(&top, base)?;
-        let files = repo::changed_files(&top, &merge_base)?;
         anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
         let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
         let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
         let mut plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
         let kept: Vec<&Path> = files.iter().map(PathBuf::as_path).filter(|f| !lists.ignore.iter().any(|i| f.starts_with(i))).collect();
-        let gone = repo::gone_but_named(&top, &kept, &files)?;
+        let mut gone = repo::gone_but_named(&top, &kept, &files, &listed)?;
         plan.add_namers(nodes, &gone.by);
-        Ok(Self { top, workspace, merge_base, files, lists, plan, gone })
+
+        let sources = Sources::read(&top, &workspace, listed, &kept)?;
+        let (there, deleted): (Vec<&Path>, Vec<&Path>) = kept.iter().partition(|f| f.symlink_metadata().is_ok());
+        let mut readers = sources.readers(&there)?;
+        readers.links.retain(|f| !lists.ignore.iter().any(|i| f.starts_with(i)));
+        plan.add_readers(nodes, &readers);
+        // Who names a deleted file tells by failing: its build, or a test that opens the file.
+        let namers = sources.readers(&deleted)?;
+        plan.add_readers(nodes, &namers);
+        readers.through.extend(namers.through);
+        gone.named.extend(namers.compiles.into_iter().chain(namers.scripts).map(|(_, file)| file));
+        drop(sources);
+        Ok(Self { top, workspace, merge_base, files, lists, plan, gone, readers })
+    }
+
+    /// The changed file that is at `path`, or the one with a string that leads to a changed file.
+    fn changed_at(&self, path: &Path) -> Option<PathBuf> {
+        let is_changed = |f: &PathBuf| self.files.binary_search(f).is_ok() && !self.lists.ignore.iter().any(|i| f.starts_with(i));
+        let places = [Some(repo::normal(path)), path.canonicalize().ok()];
+        places.into_iter().flatten().find(|f| is_changed(f) || self.readers.through.contains(f))
+    }
+
+    /// The linted members that read a changed file and that the plan doesn't test: rustc says so, or their build script does,
+    /// whatever made up the path. One that can't be asked counts too.
+    fn found_out(&self, built: &Built) -> BTreeSet<Krate> {
+        let root = &self.workspace.root;
+        let files: Vec<&Path> = self.files.iter().map(|f| &**f).filter(|f| !self.lists.ignore.iter().any(|i| f.starts_with(i))).collect();
+        let member = |id: &str| self.workspace.nodes.iter().find(|n| n.member && n.krate.id == id).map(|n| n.krate.clone());
+        let mut known = BTreeMap::new();
+        let mut found = BTreeSet::new();
+        for artifact in &built.artifacts {
+            let Some(krate) = member(&artifact.package).filter(|k| !self.plan.changed.contains(k) && !found.contains(k)) else { continue };
+            let mut read = repo::reads(root, artifact);
+            if read.is_empty() {
+                found.insert(krate);
+                continue;
+            }
+            // Clippy names the root manifest among the sources of every crate, so that says nothing of one that can't read it.
+            let may = self.readers.may.iter().any(|&i| self.workspace.nodes[i].krate == krate);
+            read.retain(|f| may || *f != root.join("Cargo.toml"));
+            if read.drain(..).any(|f| *known.entry(f).or_insert_with_key(|f| self.changed_at(f).is_some())) {
+                found.insert(krate);
+            }
+        }
+        for (id, printed) in &built.scripts {
+            let node = self.workspace.nodes.iter().find(|n| n.member && n.krate.id == *id && !self.plan.changed.contains(&n.krate));
+            let Some((dir, krate)) = node.and_then(|n| Some((n.dir.as_deref()?, &n.krate))) else { continue };
+            if watches(dir, printed, &files).unwrap_or(true) {
+                found.insert(krate.clone());
+            }
+        }
+        found
+    }
+
+    /// Adds the members that [`Change::found_out`] finds in `built`, clippy's, to the tests, and runs clippy for who uses them.
+    /// Which crates it ran for, if that failed.
+    fn promote(
+        &self,
+        steps: &mut [(&str, Vec<Krate>); 2],
+        built: &mut Built,
+        filterset: Option<&str>,
+    ) -> anyhow::Result<Option<BTreeSet<Krate>>> {
+        let found = self.found_out(built);
+        if found.is_empty() {
+            return Ok(None);
+        }
+        say(&format!("read a changed file, or may have, so tested too: {}", names(&found)));
+        let nodes = &self.workspace.nodes;
+        let at = (0..nodes.len()).filter(|&i| found.contains(&nodes[i].krate)).collect();
+        let [(verb, linted), (_, tested)] = steps;
+        tested.extend(found);
+        tested.sort();
+        let users = &affected::who_uses(nodes, &at) - &linted.iter().cloned().collect();
+        if users.is_empty() {
+            return Ok(None);
+        }
+        let (status, more) = compile(step(verb, &users, self.workspace.all_features, filterset))?;
+        if !passed(verb, status, filterset)? {
+            return Ok(Some(users));
+        }
+        built.artifacts.extend(more.artifacts);
+        built.scripts.extend(more.scripts);
+        linted.extend(users);
+        linted.sort();
+        Ok(None)
+    }
+
+    /// Why a crate that names a changed file of another isn't vouched for by the steps, which passed.
+    fn unseen(&self, built: &Built, hint: &str) -> Vec<String> {
+        let nodes = &self.workspace.nodes;
+        let mut reasons = Vec::new();
+        for node in nodes.iter().filter(|n| !n.member) {
+            let own = built.artifacts.iter().filter(|a| a.package == node.krate.id);
+            let mut read = own.flat_map(|a| repo::reads(&self.workspace.root, a)).filter_map(|f| self.changed_at(&f));
+            if let Some(file) = read.find(|f| !self.plan.path_crates.contains(f)) {
+                reasons.push(format!("nothing runs the tests of {}, which read {}", node.krate.name, self.shown(&[&file])));
+            }
+        }
+        let foreign = |node: usize, file: &Path| nodes[node].member && affected::owner(nodes, file) != Some(node);
+        let mut compiled: BTreeMap<usize, BTreeSet<PathBuf>> = BTreeMap::new();
+        for (node, file) in self.readers.compiles.iter().filter(|(node, file)| foreign(*node, file)) {
+            let sources = compiled.entry(*node).or_insert_with(|| {
+                let own = built.artifacts.iter().filter(|a| a.package == nodes[*node].krate.id);
+                own.flat_map(|a| repo::reads(&self.workspace.root, a)).map(|f| real(&f)).collect()
+            });
+            if !sources.contains(&real(file)) {
+                reasons.push(format!(
+                    "{} changed and {} names it, but didn't compile it{hint}",
+                    self.shown(&[file]),
+                    nodes[*node].krate.name
+                ));
+            }
+        }
+        for (node, file) in self.readers.scripts.iter().filter(|(node, file)| foreign(*node, file)) {
+            let Some(dir) = &nodes[*node].dir else { continue };
+            let mut printed = built.scripts.iter().filter(|(id, _)| *id == nodes[*node].krate.id).peekable();
+            if printed.peek().is_none() || !printed.all(|(_, at)| watches(dir, at, &[file]) == Some(true)) {
+                let name = &nodes[*node].krate.name;
+                let why = "names it without `cargo::rerun-if-changed`, so cargo may not have run it again";
+                reasons.push(format!("{} changed and the build script of {name} {why}", self.shown(&[file])));
+            }
+        }
+        reasons
     }
 
     /// These files from the git top level, for a message.
@@ -853,30 +1013,39 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         eprintln!("one-unit: not in any crate: {}", shown(&plan.outside.iter().map(PathBuf::as_path).collect::<Vec<_>>()));
     }
 
+    // A symlink's own path has to be read, as the file it leads to has to.
+    let sources: Vec<PathBuf> = plan.sources.iter().chain(&change.readers.links).cloned().collect();
     // Clippy type-checks the dependents too, and in one run, so nothing is built a second time for them.
-    let steps = [("clippy", [&plan.changed[..], &plan.dependents].concat()), ("test", plan.changed.clone())];
-    let mut linted = Vec::new();
+    let mut steps = [("clippy", [&plan.changed[..], &plan.dependents].concat()), ("test", plan.changed.clone())];
+    let mut built = Built::default();
     let (mut unread, mut untested) = (BTreeSet::new(), BTreeSet::new());
-    for (verb, crates) in steps.iter().filter(|(_, crates)| !crates.is_empty()) {
+    for i in 0..steps.len() {
+        let (verb, crates) = &steps[i].clone();
+        if crates.is_empty() {
+            continue;
+        }
         let mut cmd = step(verb, crates, all_features, filterset);
         let status = if *verb == "clippy" {
-            let (status, artifacts) = compile(cmd)?;
-            linted = artifacts;
+            let (status, more) = compile(cmd)?;
+            built = more;
             if status.success() {
-                unread = repo::unread(root, &plan.sources, &linted.iter().collect::<Vec<_>>());
+                if let Some(users) = change.promote(&mut steps, &mut built, filterset)? {
+                    return Ok((Verdict::Failed, format!("{what}: {verb} {}", names(&users))));
+                }
+                unread = repo::unread(root, &sources, &built.artifacts.iter().collect::<Vec<_>>());
             }
             status
-        } else if !all_features && !plan.dependents.is_empty() && linted.iter().any(|a| !a.features.is_empty()) {
+        } else if !all_features && steps[0].1.len() > crates.len() && built.artifacts.iter().any(|a| !a.features.is_empty()) {
             // Clippy ran with the dependents, and so with the features they ask for. The tests run without.
             // `cargo test`'s build even under nextest: it is the one nextest makes, and the one whose messages are read here.
             let mut no_run = step(verb, crates, all_features, None);
             no_run.args(["--no-run", "--message-format", "json-render-diagnostics"]);
-            let (status, built) = compile(no_run)?;
+            let (status, Built { artifacts: made, .. }) = compile(no_run)?;
             if status.success() {
                 // Named: a file that clippy read with other features than the tests have, and that no test read.
-                let other = |a: &&Artifact| !a.no_tests && built.iter().any(|b| a.package == b.package && a.features != b.features);
-                let others = repo::unread(root, &plan.sources, &linted.iter().filter(other).collect::<Vec<_>>());
-                untested = repo::unread(root, &plan.sources, &built.iter().collect::<Vec<_>>());
+                let other = |a: &&Artifact| !a.no_tests && made.iter().any(|b| a.package == b.package && a.features != b.features);
+                let others = repo::unread(root, &sources, &built.artifacts.iter().filter(other).collect::<Vec<_>>());
+                untested = repo::unread(root, &sources, &made.iter().collect::<Vec<_>>());
                 untested.retain(|file| !others.contains(file));
                 cmd.status().context("start cargo")?
             } else {
@@ -891,15 +1060,16 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     }
 
     let mut ran = Vec::new();
-    if !plan.changed.is_empty() {
-        ran.push(format!("clippy and test {}", names(&plan.changed)));
+    let [(_, crates), (_, tested)] = &steps;
+    if !tested.is_empty() {
+        ran.push(format!("clippy and test {}", names(tested)));
     }
-    if !plan.dependents.is_empty() {
-        ran.push(format!("clippy {}", names(&plan.dependents)));
+    if crates.len() > tested.len() {
+        ran.push(format!("clippy {}", names(crates.iter().filter(|k| !tested.contains(k)))));
     }
     // Nothing else changes the features of a package. If every member changed, nobody is left to find.
     let mut shared = None;
-    if change.can_refeature(plan.changed.len()) {
+    if change.can_refeature(tested.len()) {
         match change.features() {
             Ok(features) => match recheck(workspace, &features, &steps, filterset)? {
                 Some((Verdict::Passed, which)) => ran.push(format!("for changed features {which}")),
@@ -929,6 +1099,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         let hint = if all_features { "" } else { " (try --all-features)" };
         reasons.push(format!("{} {}{hint}", shown(&named), repo::GONE));
     }
+    reasons.extend(change.unseen(&built, if all_features { "" } else { " (try --all-features)" }));
     if !untested.is_empty() {
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
         reasons.push(format!("{} {why}", shown(&untested)));

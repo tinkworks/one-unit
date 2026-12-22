@@ -29,6 +29,25 @@ pub(crate) fn artifact(message: &Value) -> Option<Artifact> {
     })
 }
 
+/// What a build script of a package by path told cargo when it last ran, from cargo's message about it: the package's id, and
+/// where cargo may keep what it printed. Cargo before 1.100 kept it beside `out/`, in `output`.
+pub(crate) fn script(message: &Value) -> Option<(String, [PathBuf; 2])> {
+    let id = message["package_id"].as_str().filter(|id| message["reason"] == "build-script-executed" && id.contains("path+file:"))?;
+    let unit = Path::new(message["out_dir"].as_str()?).parent()?;
+    Some((id.to_owned(), [unit.join("run/stdout"), unit.join("output")]))
+}
+
+/// The paths that cargo watches for a build script, from what it printed. From its package's directory, and that whole directory
+/// if it says nothing about when to run again.
+pub(crate) fn watched(printed: &str) -> Vec<&str> {
+    let told = |line| str::strip_prefix(line, "cargo::").or_else(|| line.strip_prefix("cargo:"))?.strip_prefix("rerun-if-");
+    let mut told = printed.lines().filter_map(told).peekable();
+    if told.peek().is_none() {
+        return vec![""];
+    }
+    told.filter_map(|line| line.strip_prefix("changed=")).map(str::trim_end).collect()
+}
+
 /// Where rustc may have written the dep-info for a file it made: `NAME.d` beside `libNAME.rmeta`, or a binary `NAME`.
 /// Cargo before 1.100 names a copy of a build script, `build-script-build`, in `PACKAGE-HASH/`, where rustc wrote
 /// `build_script_build-HASH.d`.
@@ -59,6 +78,13 @@ mod tests {
         let expected = ["/w/src/lib.rs", "/w/src/a b.rs", "/out/gen.rs", "/w/C:\\x\\y.rs"].map(PathBuf::from);
         assert_eq!(sources(text, Path::new("/w")), expected);
         assert_eq!(sources("", Path::new("/w")).len(), 0);
+    }
+
+    #[test]
+    fn a_build_script_that_says_nothing_watches_its_package() {
+        assert_eq!(watched("cargo::rustc-cfg=x\nhello\n"), [""]);
+        assert_eq!(watched("cargo::rerun-if-env-changed=X\n"), [""; 0]);
+        assert_eq!(watched("cargo:rerun-if-changed=../a\r\ncargo::rerun-if-changed=b\n"), ["../a", "b"]);
     }
 
     #[test]
