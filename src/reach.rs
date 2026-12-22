@@ -14,11 +14,11 @@
 //! - A changed path that no package by path holds, and no package reads, or a file that configures cargo, rustup or
 //!   clippy for more than one crate, reaches every crate. A caller that knows a path can't affect a crate
 //!   (documentation) leaves it out.
-//! - `reads` in `[package.metadata.one-unit]` counts only when the caller passes the manifests, to [`reach_reading`]:
-//!   then a changed path that a package reads, or a directory that holds a part of what it reads, reaches it, as in
-//!   `affected`. [`reach`] alone doesn't know the lists, so it can answer narrower. With no checkout, nothing here
-//!   follows a link, nor sees that a listed path doesn't exist (`affected`'s 125). A list in a form these scanners
-//!   don't read, or a path that is absolute, leaves the repository or has a glob character, is every crate.
+//! - `reads` in `[package.metadata.one-unit]` needs the manifests, which [`reach_reading`] takes: a changed path that a
+//!   package reads, or a directory that holds a part of what it reads, reaches it, as in `affected`. [`reach`] doesn't
+//!   know the lists, and any package may list any path, so it answers every crate for any change. With no checkout,
+//!   nothing here follows a link, nor sees that a listed path doesn't exist (`affected`'s 125). A list in a form these
+//!   scanners don't read, or a path that is absolute, leaves the repository or has a glob character, is every crate.
 //!
 //! [`Reach::Everything`] is `affected`'s exit 125: "can't tell", which is every crate, never none.
 
@@ -58,19 +58,25 @@ pub struct Manifest<'a> {
     pub text: &'a str,
 }
 
-/// As [`reach`], and a changed file that a package's `reads` names reaches that package too, as in `one-unit affected`.
-/// Each package by path in `Cargo.lock` needs its manifest here; one that is missing, or whose list can't be read or
-/// placed in the repository, is [`Reach::Everything`].
+/// Which crates the change to `changed` (paths relative to the root, as [`Package::dir`]) reaches. `lock` is the root
+/// `Cargo.lock` after the change, and `old_lock` before it, when the change edits it: then only the packages that it
+/// makes new or different are changed. A changed file that a package's `reads` names reaches that package too, as in
+/// `one-unit affected`. Each package by path in `Cargo.lock` needs its manifest here; one that is missing, or whose
+/// list can't be read or placed in the repository, is [`Reach::Everything`].
 pub fn reach_reading(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: &[Manifest<'_>], changed: &[&str]) -> Reach {
     answer(lock, old_lock, packages, Some(manifests), changed)
 }
 
-/// Which crates the change to `changed` (paths relative to the root, as [`Package::dir`]) reaches. `lock` is the root
-/// `Cargo.lock` after the change, and `old_lock` before it, when the change edits it: then only the packages that it
-/// makes new or different are changed.
-/// It doesn't know the `reads` of any package: [`reach_reading`] does.
+/// [`reach_reading`] without the manifests. It doesn't know the `reads` of any package, and any of them may list any
+/// changed path, so a change is [`Reach::Everything`]; only no change is no crate.
+#[deprecated(since = "0.3.8", note = "it can't narrow a change without the `reads` lists: pass each `Cargo.toml` to `reach_reading`")]
 pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], changed: &[&str]) -> Reach {
-    answer(lock, old_lock, packages, None, changed)
+    match answer(lock, old_lock, packages, None, changed) {
+        Reach::Crates { .. } if !changed.is_empty() => {
+            Reach::Everything("no package's `reads` is known, and any may list a changed path: `reach_reading` takes them".into())
+        }
+        answer => answer,
+    }
 }
 
 fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: Option<&[Manifest<'_>]>, changed: &[&str]) -> Reach {
@@ -292,11 +298,11 @@ dependencies = [
 
     #[test]
     fn a_change_reaches_its_crate_and_every_user_of_it() {
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/core/src/lib.rs"]), crates(&["core"], &["app", "db", "web"]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/web/src/lib.rs"]), crates(&["web"], &["app"]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["apps/app/src/main.rs", "tools/tool/x"]), crates(&["app", "tool"], &[]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/core/a", "crates/web/b"]), crates(&["core", "web"], &["app", "db"]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &[]), crates(&[], &[]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["crates/core/src/lib.rs"]), crates(&["core"], &["app", "db", "web"]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["crates/web/src/lib.rs"]), crates(&["web"], &["app"]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["apps/app/src/main.rs", "tools/tool/x"]), crates(&["app", "tool"], &[]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["crates/core/a", "crates/web/b"]), crates(&["core", "web"], &["app", "db"]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &[]), crates(&[], &[]));
     }
 
     /// A manifest for each package of [`PACKAGES`], and `reads` for those named.
@@ -319,13 +325,35 @@ dependencies = [
         reach_reading(LOCK, None, &PACKAGES, &manifests, changed)
     }
 
+    /// [`reach_reading`] with a manifest for each package of [`PACKAGES`], none of which reads anything.
+    fn unread(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], changed: &[&str]) -> Reach {
+        let texts = manifests(&[]);
+        let manifests: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        reach_reading(lock, old_lock, packages, &manifests, changed)
+    }
+
     #[test]
     fn a_file_another_crate_reads_reaches_it() {
         // `tool` uses nothing, and its tests read the cases of `core`.
         let reads = [("tool", r#"["../../crates/core/tests/cases"]"#)];
         let change = ["crates/core/tests/cases/one.json"];
-        assert_eq!(reach(LOCK, None, &PACKAGES, &change), crates(&["core"], &["app", "db", "web"]), "reach alone doesn't know the list");
         assert_eq!(reading(&reads, &change), crates(&["core", "tool"], &["app", "db", "web"]));
+        #[expect(deprecated, reason = "what it answers without the lists")]
+        let blind = reach(LOCK, None, &PACKAGES, &change);
+        assert!(everything(&blind), "reach alone doesn't know the list, so it can't leave tool out: {blind:?}");
+    }
+
+    #[test]
+    #[expect(deprecated, reason = "what it answers without the lists")]
+    fn reach_without_the_lists_is_every_crate_for_any_change() {
+        for path in ["crates/core/src/lib.rs", "apps/app/src/main.rs", "crates/core/tests/cases/one.json", "contract/x.json"] {
+            assert!(everything(&reach(LOCK, None, &PACKAGES, &[path])), "{path}");
+        }
+        let new = LOCK.replace("version = \"1.0.0\"", "version = \"1.0.1\"").replace("checksum = \"aa\"", "checksum = \"bb\"");
+        assert!(everything(&reach(&new, Some(LOCK), &PACKAGES, &["Cargo.lock"])), "a crate may read Cargo.lock");
+        assert_eq!(reach(LOCK, None, &PACKAGES, &[]), crates(&[], &[]), "no change reaches nothing");
+        assert!(everything(&reach("not a lockfile", None, &PACKAGES, &[])));
+        assert!(everything(&reach(LOCK, None, &PACKAGES[1..], &[])), "app has no directory");
     }
 
     #[test]
@@ -395,18 +423,18 @@ dependencies = [
         assert!(everything(&reach_reading(LOCK, None, &PACKAGES, &twice, &change)));
         let odd = [Manifest { name: "app", text: "[package.metadata]\none-unit.reads = [\"x\"]\n" }];
         assert!(everything(&reach_reading(LOCK, None, &PACKAGES, &[&odd[..], &all[1..]].concat(), &change)));
-        assert_eq!(reach_reading(LOCK, None, &PACKAGES, &all, &change), reach(LOCK, None, &PACKAGES, &change), "no lists");
+        assert_eq!(reach_reading(LOCK, None, &PACKAGES, &all, &change), crates(&["core"], &["app", "db", "web"]), "no lists");
     }
 
     #[test]
     fn a_name_that_starts_like_a_directory_is_not_in_it() {
-        assert!(everything(&reach(LOCK, None, &PACKAGES, &["crates/core2/src/lib.rs"])));
-        assert!(everything(&reach(LOCK, None, &PACKAGES, &["crates/corefile"])));
+        assert!(everything(&unread(LOCK, None, &PACKAGES, &["crates/core2/src/lib.rs"])));
+        assert!(everything(&unread(LOCK, None, &PACKAGES, &["crates/corefile"])));
     }
 
     #[test]
     fn a_directory_that_holds_packages_reaches_them() {
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["crates"]), crates(&["core", "db", "web"], &["app"]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["crates"]), crates(&["core", "db", "web"], &["app"]));
     }
 
     #[test]
@@ -421,26 +449,26 @@ dependencies = [
             "crates/clippy.toml",
             "tools/tool/Cargo.toml",
         ] {
-            assert!(everything(&reach(LOCK, None, &PACKAGES, &[path])), "{path}");
+            assert!(everything(&unread(LOCK, None, &PACKAGES, &[path])), "{path}");
         }
-        assert!(everything(&reach("not a lockfile", None, &PACKAGES, &["crates/core/a"])));
-        assert!(everything(&reach(LOCK, None, &PACKAGES[1..], &["crates/core/a"])), "app has no directory");
+        assert!(everything(&unread("not a lockfile", None, &PACKAGES, &["crates/core/a"])));
+        assert!(everything(&unread(LOCK, None, &PACKAGES[1..], &["crates/core/a"])), "app has no directory");
         let twice = [PACKAGES.as_slice(), &[Package { name: "core", dir: "else" }]].concat();
-        assert!(everything(&reach(LOCK, None, &twice, &["crates/core/a"])));
+        assert!(everything(&unread(LOCK, None, &twice, &["crates/core/a"])));
     }
 
     #[test]
     fn configuration_of_one_crate_is_that_crates() {
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["crates/web/clippy.toml"]), crates(&["web"], &["app"]));
-        assert_eq!(reach(LOCK, None, &PACKAGES, &["tools/tool/.cargo/config.toml"]), crates(&["tool"], &[]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["crates/web/clippy.toml"]), crates(&["web"], &["app"]));
+        assert_eq!(unread(LOCK, None, &PACKAGES, &["tools/tool/.cargo/config.toml"]), crates(&["tool"], &[]));
     }
 
     #[test]
     fn a_narrowed_lockfile_reaches_the_users_of_what_it_changed() {
         let new = LOCK.replace("version = \"1.0.0\"", "version = \"1.0.1\"").replace("checksum = \"aa\"", "checksum = \"bb\"");
-        assert_eq!(reach(&new, Some(LOCK), &PACKAGES, &["Cargo.lock"]), crates(&[], &["app", "core", "db", "web"]));
+        assert_eq!(unread(&new, Some(LOCK), &PACKAGES, &["Cargo.lock"]), crates(&[], &["app", "core", "db", "web"]));
         let added = format!("{LOCK}\n[[package]]\nname = \"extra\"\nversion = \"0.1.0\"\n");
-        assert!(everything(&reach(&added, Some(LOCK), &PACKAGES, &["Cargo.lock"])), "a new package by path has no directory");
+        assert!(everything(&unread(&added, Some(LOCK), &PACKAGES, &["Cargo.lock"])), "a new package by path has no directory");
     }
 
     #[test]

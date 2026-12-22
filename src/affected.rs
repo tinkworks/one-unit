@@ -796,7 +796,8 @@ mod tests {
             plan(root, &nodes, &changed, &Narrowed::default(), &manifests, &Lists { reads, ..Lists::default() })
         }
 
-        fn reached(case: &Case) -> Reach {
+        /// What `reach_reading` answers with each package's manifest, and `reach` with none.
+        fn reached(case: &Case) -> [Reach; 2] {
             let names: Vec<String> = (0..case.dirs.len()).map(|i| format!("p{i}")).collect();
             let mut lock = String::from("version = 4\n");
             for (name, deps) in names.iter().zip(&case.deps) {
@@ -815,7 +816,9 @@ mod tests {
             let packages: Vec<Package<'_>> = names.iter().zip(&case.dirs).map(|(name, dir)| Package { name, dir }).collect();
             let manifests: Vec<Manifest<'_>> = names.iter().zip(&texts).map(|(name, text)| Manifest { name, text }).collect();
             let changed: Vec<&str> = case.changed.iter().map(String::as_str).collect();
-            reach::reach_reading(&lock, None, &packages, &manifests, &changed)
+            #[expect(deprecated, reason = "what it answers without the lists is tested too")]
+            let blind = reach::reach(&lock, None, &packages, &changed);
+            [reach::reach_reading(&lock, None, &packages, &manifests, &changed), blind]
         }
 
         #[test]
@@ -826,14 +829,17 @@ mod tests {
                 let case = case(&mut picks);
                 let plan = planned(&case);
                 let at = || format!("dirs {:?}, deps {:?}, reads {:?}, changed {:?}", case.dirs, case.deps, case.reads, case.changed);
-                match reached(&case) {
-                    Reach::Everything(_) => {}
-                    Reach::Crates { changed, dependents } => {
-                        narrowed += 1;
-                        assert!(plan.unchecked().is_empty(), "the plan vouches for less: {plan:?}; {}", at());
-                        for krate in plan.changed.iter().chain(&plan.dependents) {
-                            let name = &krate.name;
-                            assert!(changed.contains(name) || dependents.contains(name), "{name} is left out: {plan:?}; {}", at());
+                for (function, reached) in ["reach_reading", "reach"].into_iter().zip(reached(&case)) {
+                    match reached {
+                        Reach::Everything(_) => {}
+                        Reach::Crates { changed, dependents } => {
+                            narrowed += usize::from(function == "reach_reading");
+                            assert!(plan.unchecked().is_empty(), "{function}: the plan vouches for less: {plan:?}; {}", at());
+                            for krate in plan.changed.iter().chain(&plan.dependents) {
+                                let name = &krate.name;
+                                let found = changed.contains(name) || dependents.contains(name);
+                                assert!(found, "{function}: {name} is left out: {plan:?}; {}", at());
+                            }
                         }
                     }
                 }
