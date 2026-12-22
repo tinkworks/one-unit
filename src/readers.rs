@@ -58,10 +58,10 @@ pub(crate) struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     /// The ones that can name one of `files`.
-    pub(crate) fn read(top: &'a Path, workspace: &'a Workspace, listed: repo::Listed, files: &[&Path]) -> anyhow::Result<Self> {
+    pub(crate) fn read(top: &'a Path, workspace: &'a Workspace, listed: &repo::Listed, files: &[&Path]) -> anyhow::Result<Self> {
         let blind = repo::case_blind(top);
-        let repo::Listed { rust, mut links, ignored } = listed;
-        let candidates: Vec<PathBuf> = rust.into_iter().chain(ignored).collect();
+        let candidates: Vec<PathBuf> = listed.rust.iter().chain(&listed.ignored).cloned().collect();
+        let mut links = listed.links.clone();
         // One that leads out of the repository is left out, such as a fixture's `cwd -> /`, but not one that names the checkout
         // another way. Only a path that ends as one here is looked up: a disk that isn't there can take long to say so.
         let around = lower(top, blind);
@@ -111,8 +111,8 @@ impl<'a> Sources<'a> {
         named.takes(place, &file.file_stem().unwrap_or_default().to_string_lossy()).into_iter().map(PathBuf::from).collect()
     }
 
-    /// The files of a build script, from its root: the modules and the `include!`s that can be read.
-    fn script_files(&self, root: &Path) -> anyhow::Result<Vec<(PathBuf, Named)>> {
+    /// The files of a build script or of a module, from its root: the modules and the `include!`s that can be read.
+    pub(crate) fn script_files(&self, root: &Path) -> anyhow::Result<Vec<(PathBuf, Named)>> {
         let (mut files, mut left) = (Vec::new(), vec![root.to_owned()]);
         let mut seen: BTreeSet<PathBuf> = left.iter().cloned().collect();
         while let Some(file) = left.pop() {
@@ -121,6 +121,48 @@ impl<'a> Sources<'a> {
             files.push((file, named));
         }
         Ok(files)
+    }
+
+    /// The files that hold Rust and aren't named `.rs`: the root of a target, or what an `include!` or a `#[path]` takes in.
+    pub(crate) fn unnamed(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        let other = |f: &&PathBuf| f.extension().is_none_or(|e| e != "rs");
+        self.read.iter().map(|(file, _)| file).filter(other).cloned()
+    }
+
+    /// The files of each build script, by the directory of its package.
+    pub(crate) fn scripts(&self) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+        let of = |(node, files): &(usize, Vec<(PathBuf, Named)>)| {
+            let dir = self.workspace.nodes[*node].dir.clone()?;
+            Some((dir, files.iter().map(|(file, _)| file.clone()).collect()))
+        };
+        self.scripts.iter().filter_map(of).collect()
+    }
+
+    /// Whether cargo loaded the package in `dir`.
+    pub(crate) fn loaded(&self, dir: &Path) -> bool {
+        self.workspace.nodes.iter().any(|n| n.dir.as_deref() == Some(dir))
+    }
+
+    /// The manifests of the packages that have a target with its root file at `path`.
+    pub(crate) fn targets_at(&self, path: &Path) -> Vec<PathBuf> {
+        let path = lower(path, self.blind);
+        let at = self.workspace.roots.iter().filter(|r| lower(&r.file, self.blind) == path);
+        at.filter_map(|r| Some(self.workspace.nodes[r.node].dir.as_ref()?.join("Cargo.toml"))).collect()
+    }
+
+    /// The files that a crate takes in as Rust from another one's directory, with their modules, and the directories of those
+    /// that do. `home` says which crate a file is in.
+    pub(crate) fn taken(&self, home: impl Fn(&Path) -> PathBuf) -> anyhow::Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+        let mut taken: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        for (file, named) in &self.read {
+            let by = home(file);
+            for root in self.takes(file, named).into_iter().map(|f| repo::normal(&f)).filter(|f| home(f) != by && f.is_file()) {
+                for (file, _) in self.script_files(&root)? {
+                    taken.entry(file).or_default().insert(by.clone());
+                }
+            }
+        }
+        Ok(taken)
     }
 
     /// `path`, and every other path that a symlink in the repository gives it. A link counts once on each way, and of those that
@@ -260,8 +302,18 @@ impl<'a> Sources<'a> {
             // One goes up to a file of another package, or that is in a directory below its own. What it tells cargo to watch says
             // which files, once it ran.
             let climbs = script.iter().any(|(_, named)| named.climbs());
-            if files.iter().any(|f| !is_own(f) && (climbs || f.starts_with(own))) {
-                readers.may.insert(*node);
+            let goes_up = climbs || script.iter().any(|(_, named)| named.goes_up());
+            let all: Vec<&Named> = script.iter().map(|(_, named)| named).collect();
+            for file in files.iter().filter(|f| !is_own(f)) {
+                let below = file.starts_with(own);
+                if climbs || below {
+                    readers.may.insert(*node);
+                }
+                let is_rust = file.extension().is_some_and(|e| e == "rs");
+                if !is_rust && (goes_up || below) && Named::put_together(&all, &slashed(file), self.blind) {
+                    readers.sure.entry(*node).or_default().insert((*file).to_owned());
+                    readers.scripts.insert((*node, (*file).to_owned()));
+                }
             }
             for (file, named) in script {
                 let dir = file.parent().unwrap_or(own);

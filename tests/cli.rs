@@ -1705,7 +1705,7 @@ fn affected_follows_a_path_up_from_a_symlinked_directory_and_from_a_build_script
         );
         ws.write("lone/build.rs", &script);
         ws.commit(path);
-        fails("clippy base, app, lone");
+        fails("clippy base, lone, app");
     }
     // It is linted for a change that it may read, and its tests run only if it said to watch the file.
     ws.write("base/README.md", "base\n");
@@ -1869,6 +1869,249 @@ fn affected_wont_pass_a_deleted_file_that_a_build_scripts_module_or_an_odd_inclu
     ws.write("lone/src/part.inc", "pub const T: &str = include_str!(\"../../base/data.txt\");\n");
     ws.commit("part");
     breaks(&ws, "base/data.txt", 1);
+}
+
+/// A way to name a file, the file, and what is in `lone` and `app` for it.
+type Gated<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// The manifest of `lone` with the feature `x`, and with `rest` in its `[package]`.
+fn with_x(rest: &str) -> String {
+    format!("[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n{rest}\n[features]\nx = []\n")
+}
+
+/// These items, each behind the feature `x`.
+fn behind_x(items: &[&str]) -> String {
+    items.iter().flat_map(|item| ["#[cfg(feature = \"x\")]\n", *item, "\n"]).collect()
+}
+
+/// Each case names the file only behind the feature `x`: `cargo clippy` passes without it, and the build with `x` is broken.
+fn cant_tell_each(name: &str, cases: &[Gated<'_>]) {
+    let ws = Ws::new(name);
+    let mut wrong = Vec::new();
+    for (what, gone, files) in cases {
+        ws.git(&["rm", "-r", "--quiet", "lone", "app/src"]);
+        let all = [("lone/Cargo.toml", &*with_x("")), ("lone/src/lib.rs", ""), ("app/src/lib.rs", ""), (*gone, "")];
+        for (path, text) in all.iter().chain(*files) {
+            ws.write(path, text);
+        }
+        ws.lock();
+        ws.commit(what);
+        fs::remove_file(ws.dir.join(gone)).unwrap();
+        let (code, err) = ws.affected(&["main"]);
+        if code != Some(125) || !last(&err).contains(&format!("{gone} is gone")) {
+            wrong.push(format!("{what}: {code:?} {}", last(&err)));
+        }
+        ws.reset();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn affected_cant_tell_when_a_deleted_file_is_named_by_what_another_file_or_macro_says() {
+    let macros = |body: &str| format!("#[allow(unused_macros)]\nmacro_rules! {body}\n");
+    let at = [macros("at { () => { \"../../base/data.txt\" }; }"), behind_x(&["pub const T: &str = include_str!(at!());"])].concat();
+    let concat = [
+        macros("concat { ($a:literal, $b:literal) => { $a }; }"),
+        behind_x(&["pub const T: &str = include_str!(concat!(\"../../base/data.txt\", \"x\"));"]),
+    ]
+    .concat();
+    let handed = behind_x(&["mod m;", "pub const T: &str = m::m!(include_str);"]);
+    let body = |path: &str| format!("macro_rules! m {{\n    ($i:ident) => {{\n        $i!(\"{path}\")\n    }};\n}}\npub(crate) use m;\n");
+    let alias = behind_x(&["use std::include_str as inc;", "#[path = \"../../app/src/shared.rs\"]\npub mod shared;"]);
+    let (own, other) = ("lone/data.txt", "base/data.txt");
+    cant_tell_each(
+        "deleted-gated-name",
+        &[
+            ("a path that another macro gives", other, &[("lone/src/lib.rs", &at)]),
+            ("a `concat!` of its own", other, &[("lone/src/lib.rs", &concat)]),
+            ("a macro's own path", other, &[("lone/src/lib.rs", &handed), ("lone/src/m.rs", &body("../../base/data.txt"))]),
+            ("a macro's own path, in the crate", own, &[("lone/src/lib.rs", &handed), ("lone/src/m.rs", &body("../data.txt"))]),
+            (
+                "a private name in a file of another crate",
+                other,
+                &[("lone/src/lib.rs", &alias), ("app/src/shared.rs", "pub const T: &str = super::inc!(\"../../base/data.txt\");\n")],
+            ),
+            (
+                "a private name in a module of one",
+                own,
+                &[
+                    ("lone/src/lib.rs", &alias),
+                    ("app/src/shared.rs", "mod deep;\n"),
+                    ("app/src/deep.rs", "pub const T: &str = crate::inc!(\"../../lone/data.txt\");\n"),
+                ],
+            ),
+            (
+                "a `mod` in a file that isn't `.rs`",
+                "lone/src/gone.rs",
+                &[("lone/src/lib.rs", "include!(\"part.inc\");\n"), ("lone/src/part.inc", &behind_x(&["mod gone;"]))],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn affected_cant_tell_when_a_deleted_file_is_named_by_a_build_script_or_a_target_in_a_rarer_way() {
+    let script =
+        |read: &str| format!("fn main() {{\n    if std::env::var_os(\"CARGO_FEATURE_X\").is_some() {{\n        {read}\n    }}\n}}\n");
+    let (own, other) = ("lone/data.txt", "base/data.txt");
+    let help = "mod help;\n\nfn main() {\n    help::main();\n}\n";
+    let read = script("std::fs::read(\"data.txt\").unwrap();");
+    let stem =
+        |dir: &str| script(&format!("std::fs::read(std::path::Path::new(\"{dir}\").join(\"data\").with_extension(\"txt\")).unwrap();"));
+    let format = "let n = \"da\";\n        std::fs::read(format!(\"{n}ta.txt\")).unwrap();";
+    let write = "pub fn main() {\n    let [dir, out] = [\"CARGO_MANIFEST_DIR\", \"OUT_DIR\"].map(|v| std::env::var(v).unwrap());\n    \
+                 std::fs::write(format!(\"{out}/m.rs\"), format!(\"#[path = {:?}] mod g;\", format!(\"{dir}/src/{}.rs\", \"gone\"))).unwrap();\n}\n";
+    let bin = with_x("\n[[bin]]\nname = \"tool\"\npath = \"tool/\\u0074.rs\"\nrequired-features = [\"x\"]\n");
+    let [long, escaped] = ["\"\"\"gen.rs\"\"\"", "\"\\u0067en.rs\""].map(|path| with_x(&format!("build = {path}\n")));
+    let module = read.replace("fn main", "pub fn main");
+    cant_tell_each(
+        "deleted-gated-script",
+        &[
+            ("a build script's module", own, &[("lone/build.rs", help), ("lone/help.rs", &module)]),
+            (
+                "code from a build script's module",
+                "lone/src/gone.rs",
+                &[
+                    ("lone/build.rs", help),
+                    ("lone/help.rs", write),
+                    ("lone/src/lib.rs", &behind_x(&["mod m {\n    include!(concat!(env!(\"OUT_DIR\"), \"/m.rs\"));\n}"])),
+                ],
+            ),
+            ("a stem and an extension", own, &[("lone/build.rs", &stem("."))]),
+            ("a stem and an extension, from above", other, &[("lone/build.rs", &stem("../base"))]),
+            (
+                "a stem and an extension, from above in parts",
+                other,
+                &[("lone/build.rs", &stem("..").replace("(\"data\")", "(\"base\").join(\"data\")"))],
+            ),
+            ("a format", own, &[("lone/build.rs", &script(format))]),
+            (
+                "a format with a name from a module",
+                own,
+                &[
+                    ("lone/build.rs", &format!("mod help;\n\n{}", script("std::fs::read(format!(\"{}.txt\", help::NAME)).unwrap();"))),
+                    ("lone/help.rs", "pub const NAME: &str = \"data\";\n"),
+                ],
+            ),
+            (
+                "a copy in `OUT_DIR` from a listed directory",
+                "lone/pages/a.txt",
+                &[
+                    ("lone/pages/b.txt", ""),
+                    (
+                        "lone/build.rs",
+                        "fn main() {\n    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n    \
+                         for file in std::fs::read_dir(\"pages\").unwrap().map(Result::unwrap) {\n        \
+                         std::fs::copy(file.path(), out.join(file.file_name())).unwrap();\n    }\n}\n",
+                    ),
+                    ("lone/src/lib.rs", &behind_x(&["pub const T: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/a.txt\"));"])),
+                ],
+            ),
+            (
+                "an inline package",
+                own,
+                &[
+                    (
+                        "lone/Cargo.toml",
+                        "package = { name = \"lone\", version = \"0.0.0\", edition = \"2024\", build = \"gen.rs\" }\n\n[features]\nx = []\n",
+                    ),
+                    ("lone/gen.rs", &read),
+                ],
+            ),
+            ("a long string", own, &[("lone/Cargo.toml", &long), ("lone/gen.rs", &read)]),
+            ("an escape", own, &[("lone/Cargo.toml", &escaped), ("lone/gen.rs", &read)]),
+            ("a target with an escape", "lone/tool/t.rs", &[("lone/Cargo.toml", &bin), ("lone/tool/t.rs", "fn main() {}\n")]),
+        ],
+    );
+}
+
+/// Cargo doesn't know that the script reads the file, so it may not have run it again.
+#[test]
+fn affected_cant_tell_when_a_build_script_puts_the_name_of_a_changed_file_together_and_doesnt_watch_it() {
+    let ws = Ws::new("changed-pieces");
+    ws.write("base/data.txt", "data\n");
+    ws.write("base/notes.txt", "notes\n");
+    let check = "assert_eq!(std::fs::read(&path).unwrap(), b\"data\\n\");";
+    for path in ["std::path::Path::new(\"../base/data\").with_extension(\"txt\")", "format!(\"../base/{}.txt\", \"data\")"] {
+        ws.write(
+            "lone/build.rs",
+            &format!("fn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    let path = {path};\n    {check}\n}}\n"),
+        );
+        ws.commit(path);
+        // Another file, and one of `lone`, for which cargo runs the script.
+        ws.write("base/notes.txt", "other\n");
+        ws.write("lone/README.md", "lone\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(0), "{path}: {err}");
+        ws.reset();
+        ws.write("base/data.txt", "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(125), "{path}: {err}");
+        assert!(last(&err).contains("base/data.txt changed and the build script of lone names it without"), "{path}: {err}");
+        ws.reset();
+    }
+    // The name in a module of the script.
+    ws.write("lone/names.rs", "pub const NAME: &str = \"data\";\n");
+    ws.write(
+        "lone/build.rs",
+        &format!(
+            "mod names;\n\nfn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    \
+             let path = format!(\"../base/{{}}.txt\", names::NAME);\n    {check}\n}}\n"
+        ),
+    );
+    ws.commit("module");
+    // Cargo runs the script once.
+    ws.write("lone/README.md", "lone\n");
+    assert_eq!(ws.affected(&["main"]).0, Some(0));
+    ws.reset();
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    ws.reset();
+    // In a crate below the script's own package, with no `..`.
+    ws.write("base/sub/Cargo.toml", "[package]\nname = \"sub\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n");
+    ws.write("base/sub/src/lib.rs", "");
+    ws.write("base/sub/deep.txt", "data\n");
+    ws.write(
+        "base/build.rs",
+        &format!(
+            "fn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    \
+             let path = format!(\"sub/{{}}.txt\", \"deep\");\n    {check}\n}}\n"
+        ),
+    );
+    ws.commit("below");
+    ws.write("base/README.md", "base\n");
+    assert_eq!(ws.affected(&["main"]).0, Some(0));
+    ws.reset();
+    ws.write("base/sub/deep.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+}
+
+/// What is like the cases above and can't lead to the file that is gone.
+#[test]
+fn affected_passes_a_deleted_file_that_only_a_path_elsewhere_ends_like() {
+    let ws = Ws::new("deleted-alike");
+    ws.write("lone/data.txt", "data\n");
+    ws.write("lone/src/old.rs", "");
+    ws.write(
+        "lone/build.rs",
+        "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    let _ = std::fs::read(\"other.csv\");\n    \
+         for n in [\"a\", \"b\"] {\n        std::fs::write(format!(\"{out}/{n}.rs\"), \"\").unwrap();\n    }\n    \
+         std::fs::write(format!(\"{out}/kept.csv\"), \"\").unwrap();\n}\n",
+    );
+    ws.write(
+        "lone/src/lib.rs",
+        "pub const T: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/kept.csv\"));\npub const N: &str = \"data.txt\";\n",
+    );
+    ws.write("lone/kept.csv", "");
+    ws.commit("alike");
+    for gone in ["lone/data.txt", "lone/src/old.rs"] {
+        fs::remove_file(ws.dir.join(gone)).unwrap();
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(0), "{gone}: {err}");
+        ws.reset();
+    }
 }
 
 #[test]
