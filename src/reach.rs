@@ -384,6 +384,8 @@ dependencies = [
         let reads = [("tool", r#"["../../vendor/cases"]"#)];
         assert!(everything(&reading(&reads, &["vendor"])));
         assert_eq!(reading(&reads, &["vendor/cases/x.json"]), crates(&["tool"], &[]));
+        let part = [("tool", r#"["../../crates/core/sub/a"]"#)];
+        assert_eq!(reading(&part, &["crates/core/sub"]), crates(&["core", "tool"], &["app", "db", "web"]));
         // Reading a crate's file doesn't excuse a file that configures more than one.
         assert!(everything(&reading(&[("tool", r#"["../../crates"]"#)], &["crates/clippy.toml"])));
     }

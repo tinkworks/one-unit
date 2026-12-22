@@ -1,7 +1,7 @@
 //! Which files a Rust file can name in another crate's directory: the paths it writes, and whether one leads to a given
 //! file. No I/O.
 //!
-//! [`platforms::Names`](crate::platforms::Names) asks whether anything may still name a file that is gone, by the end of a
+//! [`platforms::Names`] asks whether anything may still name a file that is gone, by the end of a
 //! path. That is too wide for a file that only changed, as `lib.rs` and `mod.rs` are in every crate. So a path here is read
 //! from where rustc reads it: the directory of the file that writes it, or its package's. One that can't be read (a macro's
 //! `$name`, a variable of the environment) can be any file whose name it can end in, and the answer says so ([`Leads::May`]).
@@ -64,6 +64,8 @@ pub struct Named {
     mods: BTreeSet<String>,
     inline: BTreeSet<String>,
     climbs: bool,
+    /// What each string ends in, past its last separator.
+    ends: BTreeSet<String>,
     /// A macro has an `include!` whose path can't be read: any string here may be it.
     any_code: bool,
 }
@@ -209,10 +211,10 @@ fn above(dir: &[String], up: usize) -> Option<&[String]> {
 }
 
 /// One piece of a path that an include is given.
-enum Piece {
+pub(crate) enum Piece {
     Text(String),
     Package,
-    /// `env!("OUT_DIR")`: what a build script wrote.
+    /// `env!("OUT_DIR")`, `env!("CARGO_BIN_FILE_..")` and the like: what a build wrote.
     Out,
     Unknown,
 }
@@ -221,17 +223,17 @@ enum Piece {
 const MAX_DEPTH: usize = 32;
 
 /// A file as the lexer reads it.
-struct Text {
+pub(crate) struct Text {
     clean: Vec<u8>,
-    code: Vec<u8>,
+    pub(crate) code: Vec<u8>,
     /// Each string: its opening quote and its closing one.
-    quotes: Vec<(usize, usize)>,
+    pub(crate) quotes: Vec<(usize, usize)>,
     /// Whether the file has a `concat!` of its own.
     own_concat: bool,
 }
 
 impl Text {
-    fn read(text: &str) -> Text {
+    pub(crate) fn read(text: &str) -> Text {
         let (clean, mut code) = lex(text.as_bytes());
         blank_spaces(&mut code);
         // A string is a `"` in the code, a run of blanks and the next `"`: the lexer blanked what is inside.
@@ -245,7 +247,7 @@ impl Text {
     }
 
     /// What the string at these quotes says.
-    fn string(&self, (from, to): (usize, usize)) -> String {
+    pub(crate) fn string(&self, (from, to): (usize, usize)) -> String {
         let text = String::from_utf8_lossy(&self.clean[from + 1..to]).into_owned();
         let hashes = self.code[..from].iter().rev().take_while(|&&b| b == b'#').count();
         let raw = from.checked_sub(hashes + 1).is_some_and(|r| self.code[r] == b'r' && raw_start(&self.code, r));
@@ -253,7 +255,7 @@ impl Text {
     }
 
     /// The end of the bracket at `at`, if there is one.
-    fn shut(&self, at: usize) -> Option<usize> {
+    pub(crate) fn shut(&self, at: usize) -> Option<usize> {
         let shut = match self.code.get(at)? {
             b'(' => b')',
             b'[' => b']',
@@ -264,7 +266,7 @@ impl Text {
     }
 
     /// The pieces of the path between `from` and `to`, `depth` calls down.
-    fn pieces(&self, from: usize, to: usize, depth: usize) -> Vec<Piece> {
+    pub(crate) fn pieces(&self, from: usize, to: usize, depth: usize) -> Vec<Piece> {
         let mut from = skip_space(&self.code, from).min(to);
         let mut to = from + self.code[from..to].trim_ascii_end().len();
         if self.code[from..to].ends_with(b",") {
@@ -303,8 +305,10 @@ impl Text {
                 pieces
             }
             "env" => vec![match &self.pieces(open + 1, to - 1, depth + 1)[..] {
-                [Piece::Text(name)] if name == "CARGO_MANIFEST_DIR" => Piece::Package,
-                [Piece::Text(name)] if name == "OUT_DIR" => Piece::Out,
+                // In any case: a file is read in lower case where the disk ignores case.
+                [Piece::Text(name)] if name.eq_ignore_ascii_case("CARGO_MANIFEST_DIR") => Piece::Package,
+                [Piece::Text(name)] if name.eq_ignore_ascii_case("OUT_DIR") => Piece::Out,
+                [Piece::Text(name)] if name.to_ascii_uppercase().starts_with("CARGO_BIN_") => Piece::Out,
                 _ => Piece::Unknown,
             }],
             _ => vec![Piece::Unknown],
@@ -403,6 +407,7 @@ impl Named {
             if attributes.contains(&quote.0) {
                 named.write(&string, How::Module, if in_rules(quote.0) { From::Anywhere } else { From::File });
             } else if !string.contains('\n') && string.len() < 4096 {
+                named.ends.insert(platforms::last(&string).to_owned());
                 // Also the path in `cargo::rerun-if-changed=../x`.
                 for path in [Some(&*string), string.rsplit_once('=').map(|(_, path)| path)].into_iter().flatten() {
                     let ups = path.split(['/', '\\']).any(|part| part == "..");
@@ -497,6 +502,24 @@ impl Named {
     /// Whether it can go up from a directory to a path that it puts together. A build script may then read any file.
     pub fn climbs(&self) -> bool {
         self.climbs
+    }
+
+    /// Whether a string here starts with a `..`.
+    pub fn goes_up(&self) -> bool {
+        self.written.iter().any(|w| w.up > 0)
+    }
+
+    /// Whether a build script can put the name of the file at `path` together from the strings here, as
+    /// [`Names::puts_together`](crate::platforms::Names::puts_together) has it, and one names the directory it is in. `blind`: on
+    /// a disk that ignores case.
+    pub fn puts_together(&self, path: &str, blind: bool) -> bool {
+        let fold = |text: &str| if blind { text.to_lowercase() } else { text.to_owned() };
+        let path = fold(path);
+        let Some((above, name)) = path.rsplit_once('/') else { return false };
+        let dir = platforms::last(above);
+        let ends: Vec<String> = self.ends.iter().map(|end| fold(end)).collect();
+        self.written.iter().flat_map(|w| &w.tail).any(|part| fold(part) == dir)
+            && platforms::put_together(&ends.iter().map(String::as_str).collect(), name)
     }
 
     /// The files that this one, at `place`, takes in as Rust, as far as they can be read: what an `include!` or a `#[path]`
@@ -733,6 +756,10 @@ mod tests {
             let found = Named::of(text).script_reads("/w/b", "/w/b", &targets);
             assert_eq!(found.get(&0).map(|r| r.exact), exact, "{text}");
         }
+        let named = Named::of("fn main() { read(format!(\"../a/{}.TXT\", \"x\")); }");
+        assert!(named.puts_together("/w/a/x.TXT", false) && named.puts_together("/w/A/X.txt", true));
+        assert!(!named.puts_together("/w/a/x.txt", false) && !named.puts_together("/w/a/y.TXT", true));
+        assert!(!named.puts_together("/w/b/x.TXT", false), "in another directory");
         for (text, climbs) in [
             ("fn main() { read(format!(\"../a/{x}.txt\")); }", true),
             ("fn main() { println!(\"cargo::rerun-if-changed={dir}/../a/{x}\"); }", true),

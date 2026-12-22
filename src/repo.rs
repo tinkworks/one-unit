@@ -13,6 +13,7 @@ use anyhow::Context;
 use crate::affected::{Dep, Krate, Lists, Narrowed, Node, Read};
 use crate::depinfo::{self, Artifact};
 use crate::range::{Commit, Range};
+use crate::readers::Sources;
 use crate::{cargo, say};
 use one_unit::deps::{self, Features};
 use one_unit::platforms;
@@ -529,18 +530,27 @@ pub(crate) struct Gone {
 ///   path is a `concat!` or a macro's `$name` when its end can be the file's name. A `#[path]` to a directory above a
 ///   Rust file. An include exported under another name may be called with any path.
 /// - The name a private `use` gives an include counts in every file of its crate, which is by directory here: the nearest
-///   one above with a `Cargo.toml`.
+///   one above with a `Cargo.toml`. Also in one that the crate takes from another directory (`#[path]`, `include!`).
+/// - A string in the body of any `macro_rules!`, once any file hands a macro an include by its name.
 /// - A `mod` of its module, for a Rust file, in its own crate: the nearest directory above with a `Cargo.toml`, or one
 ///   the change deleted, without the crates below it.
-/// - The build script of its crate, when a string there is code that names files (`mod `, `#[path`, `include!`): it can
-///   write a `mod` that an `include!` reads.
-/// - A string in a `Cargo.toml` that leads to it, such as a target's `path`.
+/// - The build script of its crate, with its modules, when a string there is code that names files (`mod `, `#[path`,
+///   `include!`): it can write a `mod` that an `include!` reads. For a file that isn't Rust, also when its strings can be put
+///   together to the file's name.
+/// - A target of a loaded package that has it for its root file, or a string in a `Cargo.toml` that leads to it.
 /// - A symlink that leads to it or to a directory above it.
 ///
 /// On a disk that ignores case, names are compared in lower case, and a UTF-8 name that isn't ASCII may be named by any.
-/// Git finds the files that hold a name, so each is read once and only those are. A file it can't read may name any.
+/// Git finds the files that hold a name, so each is read once and only those are, with the ones `sources` read as Rust though
+/// they aren't named `.rs`. A file it can't read may name any.
 /// `changed` is the whole change, for the manifests it deleted.
-pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], listed: &Listed) -> anyhow::Result<Gone> {
+pub(crate) fn gone_but_named(
+    top: &Path,
+    files: &[&Path],
+    changed: &[PathBuf],
+    listed: &Listed,
+    sources: &Sources<'_>,
+) -> anyhow::Result<Gone> {
     let gone: Vec<&Path> = files.iter().copied().filter(|f| matches!(f.try_exists(), Ok(false))).collect();
     let mut found = Gone::default();
     if gone.is_empty() {
@@ -561,7 +571,9 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], l
     patterns.extend(file_names.iter().cloned());
     let case = if blind { &["-i"][..] } else { &[] };
     let mut anywhere = grep(top, case, &patterns, &["*.rs"])?;
-    anywhere.extend(ignored.iter().cloned());
+    // What is Rust and git's `*.rs` leaves out.
+    let unlisted: Vec<PathBuf> = ignored.iter().cloned().chain(sources.unnamed()).collect();
+    anywhere.extend(unlisted.iter().cloned());
     let manifests = if file_names.is_empty() { BTreeSet::new() } else { grep(top, case, &file_names, &["Cargo.toml", "*/Cargo.toml"])? };
 
     // Each crate that lost a Rust file, with the modules it lost.
@@ -577,20 +589,26 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], l
         let mut patterns: BTreeSet<String> = modules.iter().map(|m| escape(m)).collect();
         patterns.insert("mod[[:space:]]+\\$[[:alnum:]_]+".to_owned());
         let mut files = grep(dir, &[&["-w"][..], case].concat(), &patterns, &["*.rs"])?;
-        files.extend(ignored.iter().filter(|f| f.starts_with(dir)).cloned());
+        files.extend(unlisted.iter().filter(|f| f.starts_with(dir)).cloned());
         files.retain(|f| crate_of(f).as_deref() == Some(dir.as_path()));
         own.insert(dir, files);
     }
 
-    // A build script reads what its strings name.
-    let mut scripts: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
-    let mut script_of = |dir: PathBuf| scripts.entry(dir).or_insert_with_key(|d| build_script(d)).clone();
+    // A build script reads what its strings name. Cargo says which file it is, and of a package it didn't load the manifest does.
+    let mut scripts = sources.scripts();
+    for dir in gone.iter().filter_map(|g| crate_of(g)).chain(anywhere.iter().filter_map(|f| crate_of(f))) {
+        if !sources.loaded(&dir) && !scripts.contains_key(&dir) {
+            let files = build_script(&dir).map(|script| sources.script_files(&script)).transpose()?;
+            scripts.insert(dir, files.into_iter().flatten().map(|(file, _)| file).collect());
+        }
+    }
+    let script_files: BTreeSet<&PathBuf> = scripts.values().flatten().collect();
     let none = BTreeSet::new();
     // `None` for a file the change deleted as well: it names nothing. `Some(None)` for one that can't be read.
-    let mut names = |f: &Path, aliases: &BTreeSet<String>| match fs::read_to_string(f) {
+    let names = |f: &Path, aliases: &BTreeSet<String>| match fs::read_to_string(f) {
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         text => {
-            let script = crate_of(f).and_then(&mut script_of).is_some_and(|s| s == f);
+            let script = script_files.contains(&f.to_owned());
             let of = |t: String| {
                 let dir = f.parent().map_or_else(String::new, |d| fold(&d.to_string_lossy().replace('\\', "/")));
                 let names = if f.file_name().is_some_and(|n| n == "Cargo.toml") {
@@ -603,34 +621,38 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], l
             Some(text.ok().map(of))
         }
     };
-    let mut builds: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for dir in gone.iter().filter_map(|g| crate_of(g)) {
-        if let Some(script) = build_script(&dir) {
-            builds.insert(dir, script);
-        }
-    }
     let mut read: BTreeMap<PathBuf, Option<platforms::Names>> = BTreeMap::new();
-    let to_read: BTreeSet<&PathBuf> = anywhere.iter().chain(&manifests).chain(own.values().flatten()).chain(builds.values()).collect();
+    let to_read: BTreeSet<&PathBuf> =
+        anywhere.iter().chain(&manifests).chain(own.values().flatten()).chain(script_files.iter().copied()).collect();
     for f in to_read {
         read.extend(names(f, &none).map(|n| (f.clone(), n)));
     }
     let home = |f: &Path| crate_of(f).unwrap_or_else(|| top.to_owned());
-    read_by_alias(ignored, case, home, names, &mut read, &mut anywhere)?;
+    read_by_alias(&unlisted, case, home, || sources.taken(home), names, &mut read, &mut anywhere)?;
+    let handed = read.values().flatten().any(platforms::Names::hands);
 
     for g in gone {
         // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
         let path = fold(&g.to_string_lossy().replace('\\', "/"));
-        let by_path = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.path(&path)));
-        let mut by: Vec<&PathBuf> = anywhere.iter().chain(&manifests).filter(by_path).collect();
+        let by_path =
+            |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.path(&path) || (handed && n.path_in_a_macro(&path))));
+        let mut by: Vec<&PathBuf> = anywhere.iter().chain(&manifests).chain(script_files.iter().copied()).filter(by_path).collect();
         let dir = crate_of(g);
         if let (Some(dir), Some(module)) = (&dir, module(g).filter(|_| g.extension().is_some_and(|e| e == "rs"))) {
             let module = fold(module);
             let by_mod = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.mod_of(&module)));
             by.extend(own.get(dir.as_path()).into_iter().flatten().filter(by_mod));
         }
-        let script = dir.as_deref().and_then(|d| builds.get(d));
-        by.extend(script.filter(|s| read.get(*s).is_some_and(|n| n.as_ref().is_none_or(platforms::Names::writes_code))));
+        let is_rust = g.extension().is_some_and(|e| e == "rs");
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        // Of its own crate. The readers have the script of another one.
+        if let Some(files) = dir.as_ref().and_then(|dir| scripts.get(dir)) {
+            let may = |n: &platforms::Names| n.writes_code() || (!is_rust && n.puts_together(name));
+            by.extend(files.iter().filter(|f| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(may))));
+        }
         let g_folded = PathBuf::from(&path);
+        let targets = sources.targets_at(g);
+        by.extend(&targets);
         by.extend(links.iter().filter(|(_, to)| g_folded.starts_with(to)).map(|(link, _)| link));
         // A disk that ignores case may also fold other letters, or their forms (NFC, NFD), as it likes. A string can't
         // name a path that isn't UTF-8 there either.
@@ -700,21 +722,30 @@ pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Reads again, into `read` and `anywhere`, each file that holds a name a `use` in another file of its crate (`home`) gives
-/// an include. They can give it another one, so until there is none that is new.
+/// an include. They can give it another one, so until there is none that is new. `taken` says which files are in a crate from
+/// another directory; `unlisted` are the ones that git doesn't find.
 fn read_by_alias(
-    ignored: &[PathBuf],
+    unlisted: &[PathBuf],
     case: &[&str],
     home: impl Fn(&Path) -> PathBuf,
-    mut names: impl FnMut(&Path, &BTreeSet<String>) -> Option<Option<platforms::Names>>,
+    taken: impl FnOnce() -> anyhow::Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
+    names: impl Fn(&Path, &BTreeSet<String>) -> Option<Option<platforms::Names>>,
     read: &mut BTreeMap<PathBuf, Option<platforms::Names>>,
     anywhere: &mut BTreeSet<PathBuf>,
 ) -> anyhow::Result<()> {
     let mut aliases: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    if read.values().flatten().all(|n| n.aliases().is_empty()) {
+        return Ok(());
+    }
+    let taken = taken()?;
+    let homes = |f: &Path| taken.get(f).into_iter().flatten().cloned().chain([home(f)]).collect::<BTreeSet<_>>();
     loop {
         let mut more = aliases.clone();
         for (f, n) in &*read {
             if let Some(n) = n.as_ref().filter(|n| !n.aliases().is_empty()) {
-                more.entry(home(f)).or_default().extend(n.aliases().iter().cloned());
+                for home in homes(f) {
+                    more.entry(home).or_default().extend(n.aliases().iter().cloned());
+                }
             }
         }
         if more == aliases {
@@ -724,10 +755,13 @@ fn read_by_alias(
             // Git may fold only ASCII, so any other letter is any text.
             let pattern = |a: &String| a.split(|c: char| !c.is_ascii()).map(escape).collect::<Vec<_>>().join(".*");
             let mut files = grep(dir, case, &given.iter().map(pattern).collect(), &["*.rs"])?;
-            files.extend(ignored.iter().filter(|f| f.starts_with(dir)).cloned());
+            files.extend(unlisted.iter().filter(|f| f.starts_with(dir)).cloned());
             files.retain(|f| home(f) == *dir);
+            files.extend(taken.iter().filter(|(_, by)| by.contains(dir)).map(|(f, _)| f.clone()));
             for f in &files {
-                read.extend(names(f, given).map(|n| (f.clone(), n)));
+                // One in two crates can call by the names of both.
+                let all: BTreeSet<String> = homes(f).iter().filter_map(|home| more.get(home)).flatten().cloned().collect();
+                read.extend(names(f, &all).map(|n| (f.clone(), n)));
             }
             anywhere.extend(files);
         }

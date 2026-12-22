@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::{self, Cfg, Target};
 use crate::deps;
+use crate::named::{Piece, Text};
 
 /// A workspace crate: its package name, its directory relative to the repository's root (as
 /// [`crate::reach::Package::dir`]), and its `Cargo.toml`.
@@ -608,14 +609,13 @@ const WRITTEN: [&str; 5] = ["mod ", "#[path", "include!", "include_str!", "inclu
 /// narrower, than rustc: it doesn't place a file in the module tree.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Names {
-    /// The modules a `mod name;` declares, under any cfg or in any inline module.
+    /// The modules a `mod name;` declares, under any cfg or in any inline module. A `$` for a `mod $name;` in a macro, which can
+    /// declare any.
     mods: BTreeSet<String>,
-    /// A `mod $name;` in a macro, which can declare any module.
-    any_mod: bool,
-    /// Its string literals, as written, and whether each is the path of an `include!`, `include_str!` or `include_bytes!`.
+    /// Its string literals, and once more the path of each `include!`, `include_str!` and `include_bytes!`, with `true`.
     strings: Vec<(String, bool)>,
-    /// The end of each path an include makes with `concat!` or a macro's `$name`: the last piece, when that is a
-    /// string, or `None` when it isn't and the path can be any file.
+    /// The end of each path of an include that can't be read (a macro's `$name`, another macro's `at!()`, a variable of the
+    /// environment): the last piece, when that is a string, or `None` when it isn't and the path can be any file.
     built: Vec<Option<String>>,
     /// The strings of a `path = "..."` in an attribute (`#[path]`, or in a `cfg_attr`): on an inline module, a directory
     /// whose files its `mod`s declare.
@@ -626,6 +626,10 @@ pub struct Names {
     /// Any string can be a path that is read: an include is among a macro's tokens, which can call it with any of them,
     /// or this is a build script ([`Names::reading`]).
     reads: bool,
+    /// A macro is handed the name of an include, which it can call with a string in its own body ([`Names::hands`]).
+    hands: bool,
+    /// The strings in the bodies of its `macro_rules!`.
+    bodies: Vec<String>,
     /// The names a private `use` here gives an include. The other files of its crate can call it by them too.
     aliases: BTreeSet<String>,
     /// The paths a manifest names, from the top: where its directory makes them lead.
@@ -639,84 +643,71 @@ impl Names {
 
     /// As [`Names::of`], in a crate where other files give an include the names `aliases` ([`Names::aliases`]).
     pub fn of_crate(text: &str, aliases: &BTreeSet<String>) -> Names {
-        let (clean, mut code) = lex(text.as_bytes());
-        blank_spaces(&mut code);
+        let text = Text::read(text);
+        let (code, quotes) = (&text.code[..], &text.quotes[..]);
         let mut names = Names::default();
         let mut i = 0;
-        while let Some(found) = find(&code, i, b"mod") {
+        while let Some(found) = find(code, i, b"mod") {
             i = found + 3;
             if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
                 continue;
             }
-            let at = skip_space(&code, found + 3);
+            let at = skip_space(code, found + 3);
             if code.get(at) == Some(&b'$') {
-                names.any_mod = true;
+                names.mods.insert("$".to_owned());
                 continue;
             }
-            let (name, len) = mod_name(&code, at);
-            if !name.is_empty() && code.get(skip_space(&code, at + len)) == Some(&b';') {
+            let (name, len) = mod_name(code, at);
+            if !name.is_empty() && code.get(skip_space(code, at + len)) == Some(&b';') {
                 names.mods.insert(name.to_owned());
             }
         }
-        // A string is a `"` in the code, a run of blanks and the next `"`: the lexer blanked what is inside.
-        let mut quotes = Vec::new();
-        let mut open = None;
-        for (at, &b) in code.iter().enumerate() {
-            if b == b'"' {
-                match open.take() {
-                    None => open = Some(at),
-                    Some(from) => quotes.push((from, at)),
-                }
-            }
-        }
-        let mut included = vec![false; quotes.len()];
-        let macros = names.includes(&code, aliases);
-        // Each call, and whether it is a `concat!` that can be a path itself.
+        let tokens = macro_tokens(code);
+        let macros = names.includes(code, &tokens, aliases);
+        // Each call: its name and its `!`.
         let bangs = |name: &str| {
-            let after = |found: usize| skip_space(&code, found + name.len());
-            words(&code, name).into_iter().map(after).filter(|&bang| code.get(bang) == Some(&b'!')).collect::<Vec<_>>()
+            let call = |at: usize| (at, skip_space(code, at + name.len()));
+            words(code, name).into_iter().map(call).filter(|&(_, bang)| code.get(bang) == Some(&b'!')).collect::<Vec<_>>()
         };
-        let mut calls: Vec<(usize, bool)> = macros.iter().flat_map(|name| bangs(name)).map(|bang| (bang, false)).collect();
+        // The path of each include, and each `concat!` that can be one: from where to where.
+        let mut paths = Vec::new();
+        for (_, bang) in macros.iter().flat_map(|name| bangs(name)) {
+            let open = skip_space(code, bang + 1);
+            paths.extend(text.shut(open).map(|end| (open + 1, end - 1)));
+        }
         if names.reads {
-            calls.extend(bangs("concat").into_iter().map(|bang| (bang, true)));
+            paths.extend(bangs("concat").into_iter().filter_map(|(at, bang)| Some((at, text.shut(skip_space(code, bang + 1))?))));
             if code.contains(&b'$') {
                 names.built.push(None);
             }
         }
-        for (bang, concat) in calls {
-            let at = skip_space(&code, bang + 1);
-            let Some(&open) = code.get(at) else { continue };
-            let shut = match open {
-                b'(' => b')',
-                b'[' => b']',
-                b'{' => b'}',
-                _ => continue,
-            };
-            let end = close(&code, at, open, shut);
-            let inside: Vec<usize> = (0..quotes.len()).filter(|&q| quotes[q].0 > at && quotes[q].1 < end).collect();
-            let args = &code[at + 1..end.saturating_sub(1).max(at + 1)];
-            if concat || find(args, 0, b"concat!").is_some() || args.contains(&b'$') {
-                // The last piece is a string of the `concat!` itself, one bracket in, that only blanks, commas and brackets follow.
-                let depth = |q: usize| {
-                    code[at + 1..quotes[q].0].iter().fold(0i32, |d, b| d + i32::from(b"([{".contains(b)) - i32::from(b")]}".contains(b)))
-                };
-                let trails = |q: usize| code[quotes[q].1 + 1..end].iter().all(|b| b.is_ascii_whitespace() || b",)]}".contains(b));
-                let last = inside.last().filter(|&&q| trails(q) && depth(q) == i32::from(!concat));
-                names.built.push(last.map(|&q| String::from_utf8_lossy(&clean[quotes[q].0 + 1..quotes[q].1]).into_owned()));
-            } else {
-                for q in inside {
-                    included[q] = true;
+        for (from, to) in paths.into_iter().filter(|&(from, to)| from < to && skip_space(code, from) < to) {
+            let mut pieces = &text.pieces(from, to, 0)[..];
+            if let [Piece::Out, rest @ ..] = pieces {
+                // What a build wrote is no file of ours, unless the path leaves its directory.
+                if rest.iter().all(|p| matches!(p, Piece::Text(text) if !text.contains(".."))) {
+                    continue;
                 }
+            } else if let [Piece::Package, rest @ ..] = pieces {
+                pieces = rest;
+            }
+            let text = |p: &Piece| if let Piece::Text(text) = p { Some(text.clone()) } else { None };
+            match pieces.iter().map(text).collect::<Option<String>>() {
+                Some(path) => names.strings.push((path, true)),
+                None => names.built.push(pieces.last().and_then(text)),
             }
         }
-        let attributes: BTreeSet<usize> = path_values(&code).into_iter().collect();
-        for (q, &(from, to)) in quotes.iter().enumerate() {
-            let text = String::from_utf8_lossy(&clean[from + 1..to]).into_owned();
-            names.writes_code |= WRITTEN.iter().any(|w| text.contains(w));
-            if attributes.contains(&from) {
-                names.dirs.push(text.clone());
+        let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
+        for &quote in quotes {
+            let string = text.string(quote);
+            names.writes_code |= WRITTEN.iter().any(|w| string.contains(w));
+            if attributes.contains(&quote.0) {
+                names.dirs.push(string.clone());
             }
-            names.strings.push((text, included[q]));
+            if tokens.iter().any(|t| t.rules && t.open < quote.0 && quote.0 < t.shut) {
+                names.bodies.push(string.clone());
+            }
+            names.strings.push((string, false));
         }
         names
     }
@@ -765,6 +756,25 @@ impl Names {
         self
     }
 
+    /// Whether a macro is handed the name of an include here, without a path in brackets after it. The macro can be in any
+    /// file, and have the path in its body: [`Names::path_in_a_macro`].
+    pub fn hands(&self) -> bool {
+        self.hands
+    }
+
+    /// Whether a string in the body of a `macro_rules!` here can lead to `path`, as [`Names::path`] has it for one that is read.
+    pub fn path_in_a_macro(&self, path: &str) -> bool {
+        let parts: Vec<&str> = path.split('/').collect();
+        self.bodies.iter().any(|s| leads(s, &parts))
+    }
+
+    /// Whether this, as a build script, can put the name of the file `name` together from its strings: the text of a `format!`
+    /// with others, or with numbers, for the variables (`format!("{table}.csv")`), or a stem and an extension
+    /// (`join("table").with_extension("csv")`).
+    pub fn puts_together(&self, name: &str) -> bool {
+        put_together(&self.strings.iter().map(|(s, _)| last(s)).collect(), name)
+    }
+
     /// The names a private `use` in this file gives an include.
     pub fn aliases(&self) -> &BTreeSet<String> {
         &self.aliases
@@ -774,16 +784,19 @@ impl Names {
     /// exported under another name can be called from any file with any path. One among a macro's tokens can be called
     /// with any string here, whatever is next to it: how the macro takes its tokens apart isn't read. Not so a whole call
     /// written in the body of a `macro_rules!` ([`written_call`]).
-    fn includes(&mut self, code: &[u8], aliases: &BTreeSet<String>) -> Vec<String> {
-        let tokens = macro_tokens(code);
+    fn includes(&mut self, code: &[u8], tokens: &[Tokens], aliases: &BTreeSet<String>) -> Vec<String> {
         let own = ["include", "include_str", "include_bytes"];
         let mut includes: Vec<String> = own.map(str::to_owned).into();
         includes.extend(aliases.iter().filter(|a| !own.contains(&a.as_str())).cloned());
         let mut i = 0;
         while let Some(name) = includes.get(i).cloned() {
             for found in words(code, &name) {
-                self.reads |=
+                let inside =
                     tokens.iter().any(|t| t.open < found && found < t.shut && !(t.rules && written_call(code, t.open, found, name.len())));
+                self.reads |= inside;
+                let bang = skip_space(code, found + name.len());
+                let is_call = code.get(bang) == Some(&b'!') && matches!(code.get(skip_space(code, bang + 1)), Some(b'(' | b'[' | b'{'));
+                self.hands |= inside && !is_call;
                 let Some(public) = use_of(code, found) else { continue };
                 let after = skip_space(code, found + name.len());
                 if ident(code, after) == "as" {
@@ -807,7 +820,7 @@ impl Names {
 
     /// Whether a `mod` here can declare `module`.
     pub fn mod_of(&self, module: &str) -> bool {
-        self.any_mod || self.mods.contains(module)
+        self.mods.contains("$") || self.mods.contains(module)
     }
 
     /// Whether a path here can lead to `path`, a file that is gone, `/` between its parts and from any directory above
@@ -819,10 +832,7 @@ impl Names {
         let name = path.rsplit('/').next().unwrap_or(path);
         let rust = name.rsplit_once('.').is_some_and(|(_, e)| e == "rs");
         let parts: Vec<&str> = path.split('/').collect();
-        let ends = |s: &str| {
-            let wrote = wrote(s);
-            if wrote.contains(&"..") { wrote.last() == Some(&name) } else { !wrote.is_empty() && parts.ends_with(&wrote) }
-        };
+        let ends = |s: &str| leads(s, &parts);
         let above = |s: &str| {
             let wrote = wrote(s);
             let dirs = &parts[..parts.len().saturating_sub(1)];
@@ -1098,6 +1108,40 @@ fn wrote(path: &str) -> Vec<&str> {
     let up = wrote.iter().take_while(|p| **p == "..").count();
     wrote.drain(..up);
     wrote
+}
+
+/// Whether a string whose parts end those of a file's path leads to it: past a `..` only the last one tells.
+fn leads(string: &str, parts: &[&str]) -> bool {
+    let wrote = wrote(string);
+    if wrote.contains(&"..") { wrote.last() == parts.last() } else { !wrote.is_empty() && parts.ends_with(&wrote) }
+}
+
+/// What is after the last separator of a path.
+pub(crate) fn last(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Whether `name` can be put together from these strings ([`Names::puts_together`]), each the [`last`] part of one.
+pub(crate) fn put_together(strings: &BTreeSet<&str>, name: &str) -> bool {
+    let split = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty());
+    split.is_some_and(|(stem, end)| strings.contains(stem) && (strings.contains(end) || strings.contains(format!(".{end}").as_str())))
+        || strings.iter().any(|format| formats(format, name, strings))
+}
+
+/// Whether the text of a `format!` makes `name` with one of `values`, or a number, for each `{...}` in it.
+fn formats(format: &str, name: &str, values: &BTreeSet<&str>) -> bool {
+    let mut rest = format;
+    // Up to where in `name` the text so far can reach.
+    let mut ends = BTreeSet::from([0]);
+    while let Some((text, variable)) = rest.split_once('{') {
+        let Some((_, after)) = variable.split_once('}') else { return false };
+        let starts = ends.iter().filter(|&&at| name[at..].starts_with(text)).map(|at| at + text.len());
+        let is_value = |v: &str| values.contains(v) || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+        let reach = |at: usize| (at + 1..=name.len()).filter(move |&end| name.is_char_boundary(end) && is_value(&name[at..end]));
+        ends = starts.flat_map(reach).collect();
+        rest = after;
+    }
+    rest.len() < format.len() && ends.iter().any(|&at| name[at..] == *rest)
 }
 
 /// Where `word` is in `code`, as a whole identifier.
@@ -2021,6 +2065,70 @@ version = "0.1.0"
         assert!(!manifest("bin = [{ name = \"t\", path = \"src/t.rs\" }]\n", "/w/a/src/t.rs"));
         assert!(!manifest("[package]\nname = \"shared.rs\"\nreadme = \"README.md\"\ninclude = [\"t.rs\"]\n", "/w/b/README.md"));
         assert!(!manifest("[package]\nname = \"shared.rs\"\n", "/w/b/shared.rs"));
+    }
+
+    #[test]
+    fn an_include_whose_path_isnt_written_there_may_name_any_file() {
+        let leads =
+            |path: &str| Names::of(&format!("const A: &str = include_str!({path});\nconst B: &str = \"b.txt\";\n")).path("/w/a/b.txt");
+        for path in
+            ["at!()", "env!(\"X\")", "concat!(env!(\"X\"), \"/b.txt\")", "concat!(\"../a/\", at!())", "\"\\x62.txt\"", "\"a/b.\\\n   txt\""]
+        {
+            assert!(leads(path), "{path}");
+        }
+        // Written there, or what a build made.
+        for path in [
+            "\"c.txt\"",
+            "concat!(env!(\"X\"), \"/c.txt\")",
+            "concat!(\"c/\", \"b.txt\")",
+            "concat!(env!(\"OUT_DIR\"), \"/b.txt\")",
+            "concat!(env!(\"out_dir\"), \"/b.txt\")",
+            "env!(\"CARGO_BIN_EXE_b\")",
+            "",
+        ] {
+            assert!(!leads(path), "{path}");
+        }
+        assert!(leads("concat!(env!(\"OUT_DIR\"), \"/../../a/b.txt\")"));
+        // The file's own `concat!` can make anything.
+        let own = "macro_rules! concat { ($a:literal, $b:literal) => { $a }; }\nconst A: &str = include_str!(concat!(\"b.txt\", \"x\"));\n";
+        assert!(Names::of(own).path("/w/a/b.txt"));
+    }
+
+    #[test]
+    fn a_macro_that_is_handed_an_include_can_have_the_path() {
+        let hands = |text: &str| Names::of(text).hands();
+        assert!(hands("m!(include_str);\n") && hands("m!(include_str!, 1);\n") && hands("use std::include_str as inc;\nm!(inc);\n"));
+        assert!(!hands("vec![include_str!(\"a.txt\")];\n") && !hands("include_str!(\"a.txt\");\n"));
+        let body = Names::of("macro_rules! m {\n    ($i:ident) => { $i!(\"../a/b.txt\") };\n}\nconst C: &str = \"c.txt\";\n");
+        assert!(body.path_in_a_macro("/w/a/b.txt") && !body.path("/w/a/b.txt"));
+        assert!(!body.path_in_a_macro("/w/a/c.txt") && !body.path_in_a_macro("/w/c/b.txt"));
+    }
+
+    #[test]
+    fn a_build_script_can_put_a_name_together_from_its_strings() {
+        let can = |code: &str| Names::of(&format!("fn main() {{\n    {code};\n}}\n")).puts_together("a7.up.sql");
+        for code in [
+            "for n in [\"a7\"] { read(format!(\"d/{n}.up.sql\")) }",
+            "for n in 0..9 { read(format!(\"d/a{n:?}.up.sql\")) }",
+            "read(format!(\"{}.{}.sql\", \"a7\", \"up\"))",
+            "read(format!(\"{}{}\", \"a7.\", \"up.sql\"))",
+            "read(dir.join(\"a7.up\").with_extension(\"sql\"))",
+            "read([\"d/a7.up\", \".sql\"].concat())",
+        ] {
+            assert!(can(code), "{code}");
+        }
+        for code in [
+            // Nothing here is what the variable has to be.
+            "for n in [\"b\"] { read(format!(\"d/{n}.up.sql\")) }",
+            "for n in [\"a7\"] { read(format!(\"d/{n}.txt\")) }",
+            "for n in [\"a7\"] { read(format!(\"{n}\")) }".replace("a7", "a").as_str(),
+            "read(format!(\"{}.{}.sql\", \"a7\", x))",
+            "read(dir.join(\"a7\").with_extension(\"sql\"))",
+            "read(\"a7.up\")",
+            "read(\"{a7.up.sql\")",
+        ] {
+            assert!(!can(code), "{code}");
+        }
     }
 
     #[test]

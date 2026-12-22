@@ -739,10 +739,9 @@ impl Change {
         let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
         let mut plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
         let kept: Vec<&Path> = files.iter().map(PathBuf::as_path).filter(|f| !lists.ignore.iter().any(|i| f.starts_with(i))).collect();
-        let mut gone = repo::gone_but_named(&top, &kept, &files, &listed)?;
+        let sources = Sources::read(&top, &workspace, &listed, &kept)?;
+        let mut gone = repo::gone_but_named(&top, &kept, &files, &listed, &sources)?;
         plan.add_namers(nodes, &gone.by);
-
-        let sources = Sources::read(&top, &workspace, listed, &kept)?;
         let (there, deleted): (Vec<&Path>, Vec<&Path>) = kept.iter().partition(|f| f.symlink_metadata().is_ok());
         let mut readers = sources.readers(&there)?;
         readers.links.retain(|f| !lists.ignore.iter().any(|i| f.starts_with(i)));

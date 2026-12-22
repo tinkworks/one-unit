@@ -243,29 +243,41 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   dependent turns a feature on, and the tests didn't, is named too, unless its target has no tests of its own (most
   examples and benches). `--ignore` applies, for a file that only a test reads, such as `tests/ui/*.rs`. A deleted
   file has nothing left to compile, and is not one of these, when nothing may still name it (tracked, untracked
-  or ignored): in any crate, a string that leads to it (`#[path]`, or for a file that isn't Rust only the path of an
-  `include!`, `include_str!` or `include_bytes!`, also under a name a `use` gives it, any string in a file with
-  an include among a macro's tokens or in a build script, and one an include builds with `concat!` or a macro's `$name` when its
-  end can be the file's name), a `#[path]` to a directory above a Rust file, a `path` or `build` in a `Cargo.toml`, or
-  a symlink to it or to a directory above it; in its own crate, a `mod` of its name under any `cfg` or from a macro
-  (`mod $name;`), or a build script that writes code naming files (`mod `, `#[path`, `include!` in a string). An
+  or ignored). In any crate, that is
+  - a `#[path]` to it, or to a directory above a Rust file, and for a Rust file any string that leads to it;
+  - the path of an `include!`, `include_str!` or `include_bytes!`, also under a name a `use` gives it. One whose path isn't
+    written there (a macro's `$name`, `at!()`, `env!("X")`, a `concat!` that the file defines itself) may name any file that
+    ends as it does, and any file at all if its end isn't written either. One in `OUT_DIR` names none;
+  - any string in a file with an include among a macro's tokens, or in a build script and its modules;
+  - a string in the body of a `macro_rules!`, when some file hands a macro an include by its name (`m!(include_str)`);
+  - the root file of a target, a `path` or `build` in a `Cargo.toml`, or a symlink to it or to a directory above it.
+
+  In its own crate, it is also a `mod` of its name under any `cfg` or from a macro (`mod $name;`), or a build script that
+  writes code naming files (`mod `, `#[path`, `include!` in a string). An
   include exported under another name (`pub use std::include_str as text;`) may name any file. On a disk that ignores
   case, names are compared in lower case, and a deleted file whose name is UTF-8 but not ASCII may be named by
   anything. A crate whose file may name it is linted too, and one that still may after that is named as gone, since
-  the build that turns that `cfg` on is broken. A build script is seen only when one string holds the file's name:
-  one that builds the name from pieces (`join("data").with_extension("txt")`), reads it from the environment or
-  lists a directory isn't seen here, but the crate of one that may reach the file is linted, as
-  [below](#files-of-another-crate). An include is among a macro's tokens when its name is anywhere in a macro call's
+  the build that turns that `cfg` on is broken.
+
+  A build script can also put the name of a file that isn't Rust together from its strings: a stem and an extension
+  (`join("data").with_extension("txt")`), or the text of a `format!` with strings or numbers for its variables. That counts for
+  a file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the script reads the
+  file only under a `cfg` or a feature: a name with a part from the environment, a listed directory or another program, or one
+  cut in another way (`["da", "ta.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion
+  is then 125, as the list names a path that doesn't exist.
+
+  An include is among a macro's tokens when its name is anywhere in a macro call's
   brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
   name there counts too, and so does a whole `include_str!("x")` in a call's brackets. If such a file also has a `$` in
   its code, as each `macro_rules!` with an argument has, it may name any file. A whole include that the body of a
   `macro_rules!` writes itself is read as one outside a macro: a `$` in its path may be anything, one elsewhere in the
   file doesn't matter. A name that a private `use` gives an include
-  (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same. A crate that reads
+  (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same, and in the files that
+  one of those takes from another crate's directory. A crate that reads
   such a file as [below](#files-of-another-crate) is linted too, so an include that is compiled fails there. Not seen,
-  when a `cfg` turns the code off: a file of that crate in another crate's directory (`#[path]`) that uses the name, a
-  macro in another file that puts its own path into the include it is handed, and outside a macro an include whose path
-  another macro gives (`include_str!(path!())`).
+  when a `cfg` turns the code off: a `concat!` that another file of the crate defines, a path that a procedural macro makes, and
+  the build script of a crate that cargo didn't load when its manifest spells `build` in a rarer way (in an inline `package`
+  table, or with an escape).
 - a file of another crate that an include, a `#[path]` or a manifest names, when rustc didn't read it for that crate (not when a
   macro is handed the path or puts it together); or that a build script names without telling cargo to watch it. See
   [Files of another crate](#files-of-another-crate).
@@ -323,7 +335,10 @@ users are linted, also one below a path that `--ignore` names, as that is about 
 - a `path` or `build` in its `Cargo.toml`, or a symlink, that leads to it. A symlink beside its `Cargo.toml` to a license, notice,
   readme or changelog, by its name (with no extension, `.md` or `.txt`), counts only when a string names it;
 - a `#[path]`, `include!`, manifest or symlink to a Rust file that reads the changed one in turn;
-- a build script with its name in a string, or that of a directory above it, in the script or in a module of it.
+- a build script with its name in a string, or that of a directory above it, in the script or in a module of it;
+- a build script with the pieces of its name in strings, if it isn't a Rust file: a stem and an extension, or the text of a
+  `format!` and what goes in it. A string also has to name the directory it is in, and the script has to go up from its own
+  (`..`, `parent()`, `ancestors()` or `pop()`), unless the file is below its package's.
 
 Some crates only may read the file, and these are linted. Their tests run when rustc says that it read the file, or a
 Rust file with a string that leads to it, or when cargo watches it for the build script (`cargo::rerun-if-changed`, or any file
@@ -338,8 +353,9 @@ below the package if the script prints no `rerun-if-` line), or when that can't 
 Not seen: a test that puts the path together (`dir.join("..").join("a/x")`), lists a directory, or gets the path of its readme or
 license from cargo (`CARGO_PKG_README`); a string in a Rust file that a crate at another depth takes, read from that crate's
 directory; a build script that gets the path from the environment or another program, or from a function in another crate that
-puts it together. Nor one that puts it together and watches nothing, where cargo has an old run of it: name the file in the
-crate's `reads`. Of the symlinks, not one that leads out of the repository, nor one that git ignores unless its name ends in `.rs`.
+puts it together. Nor one that watches nothing and gets a part of the name, or its directory's name, from anywhere but its own
+strings, where cargo has an old run of it: name the file in the crate's `reads`. Of the symlinks, not one that leads out of the
+repository, nor one that git ignores unless its name ends in `.rs`.
 When more than 10,000 paths lead to a changed file through symlinks, the answer is 125.
 
 ### Lists in Cargo.toml
