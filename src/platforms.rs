@@ -1203,6 +1203,9 @@ fn written_call(code: &[u8], body: usize, at: usize, len: usize) -> bool {
 pub(crate) fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
     let mut tokens = Vec::new();
     for (mark, &b) in code.iter().enumerate() {
+        if b != b'!' && b != b'#' {
+            continue;
+        }
         let mut at = skip_space(code, mark + 1);
         let mut rules = false;
         if b == b'!' {
@@ -1862,6 +1865,14 @@ version = "0.1.0"
             assert!(leads(call, "/w/b.txt"), "{call}");
         }
         assert!(Names::of(&format!("call! {{ {} }}", body("include_str!(\"a.txt\")"))).path("/w/b.txt"));
+    }
+
+    /// The blanks that a string of 20 MB leaves are passed over once, not once for each of them.
+    #[test]
+    fn a_long_run_of_blanks_takes_one_pass() {
+        let mut code = vec![b' '; 20_000_000];
+        code.extend_from_slice(b"call!(x)");
+        assert_eq!(macro_tokens(&code).len(), 1);
     }
 
     /// An include's name put anywhere among random tokens that a macro gets is counted, and without it they are not.

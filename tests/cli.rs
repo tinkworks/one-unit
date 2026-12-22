@@ -2046,6 +2046,19 @@ fn affected_narrows_the_root_manifest_to_the_crates_that_use_a_changed_dependenc
     assert!(last(&err).contains("no changed file belongs to a crate"), "{err}");
 }
 
+/// Clippy lists the root manifest among the files that each crate reads, which says nothing of who does.
+#[test]
+fn a_changed_root_manifest_does_not_test_every_crate_that_clippy_builds() {
+    let ws = Ws::new("root-manifest-read");
+    let root = fs::read_to_string(ws.dir.join("Cargo.toml")).unwrap();
+    ws.write("Cargo.toml", &format!("{root}# note\n"));
+    let app = fs::read_to_string(ws.dir.join("app/src/lib.rs")).unwrap();
+    ws.write("app/src/lib.rs", &format!("{app}// x\n"));
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test app ("), "{err}");
+}
+
 impl Ws {
     /// `base` and `lone` use `dep`, a path crate that is no member, and only `base` asks for its feature `more`. `third` uses
     /// none of them. What `affected` changes in its files fails the test.

@@ -774,7 +774,14 @@ impl Change {
         for artifact in &built.artifacts {
             let Some(krate) = member(&artifact.package).filter(|k| !self.plan.changed.contains(k) && !found.contains(k)) else { continue };
             let mut read = repo::reads(root, artifact);
-            if read.is_empty() || read.drain(..).any(|f| *known.entry(f).or_insert_with_key(|f| self.changed_at(f).is_some())) {
+            if read.is_empty() {
+                found.insert(krate);
+                continue;
+            }
+            // Clippy names the root manifest among the sources of every crate, so that says nothing of one that can't read it.
+            let may = self.readers.may.iter().any(|&i| self.workspace.nodes[i].krate == krate);
+            read.retain(|f| may || *f != root.join("Cargo.toml"));
+            if read.drain(..).any(|f| *known.entry(f).or_insert_with_key(|f| self.changed_at(f).is_some())) {
                 found.insert(krate);
             }
         }
