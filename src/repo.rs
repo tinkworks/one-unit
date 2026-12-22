@@ -321,12 +321,26 @@ pub(crate) fn merge_base(top: &Path, base: &str) -> anyhow::Result<String> {
 /// Every path that differs from `merge_base`, in the working tree or not tracked yet, joined to `top` and
 /// sorted. A deleted file has no real path to canonicalize.
 pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<PathBuf>> {
+    changed(top, merge_base, || untracked(top, "."))
+}
+
+/// The files that git neither tracks nor ignores: `what` in `dir`, or all below it for `.`.
+pub(crate) fn untracked(dir: &Path, what: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let listed = git_bytes(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", what])?;
+    Ok(paths(&listed)?.into_iter().map(|p| dir.join(p)).collect())
+}
+
+/// [`changed_files`], with what `untracked` says of those, asked after git compared the others.
+pub(crate) fn changed(
+    top: &Path,
+    merge_base: &str,
+    untracked: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
+) -> anyhow::Result<Vec<PathBuf>> {
     let tracked = git_bytes(
         top,
         &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "--no-relative", "--no-ext-diff", merge_base, "--"],
     )?;
-    let untracked = git_bytes(top, &["ls-files", "--others", "--exclude-standard", "-z"])?;
-    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().chain(paths(&untracked)?).map(|p| top.join(p)).collect();
+    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().map(|p| top.join(p)).chain(untracked()?).collect();
     files.sort();
     files.dedup();
     Ok(files)

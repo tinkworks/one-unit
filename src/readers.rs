@@ -16,7 +16,7 @@ pub(crate) struct Readers {
     /// Something in the crate names the file: a string, its manifest or a symlink. Its tests can depend on it.
     pub(crate) sure: BTreeMap<usize, BTreeSet<PathBuf>>,
     /// An include here has a path that can't be read and that can be the file's, or the build script goes up to a path that it
-    /// puts together. What rustc read tells, and what the script says to watch.
+    /// puts together, or has the file below its package. What rustc read tells, and what the script says to watch.
     pub(crate) may: BTreeSet<usize>,
     /// An include, a `#[path]` or the manifest names exactly this file, so rustc reads it unless a `cfg` or a feature is off.
     pub(crate) compiles: BTreeSet<(usize, PathBuf)>,
@@ -24,6 +24,8 @@ pub(crate) struct Readers {
     pub(crate) scripts: BTreeSet<(usize, PathBuf)>,
     /// The other paths of these files that end in `.rs`, through a symlink.
     pub(crate) links: Vec<PathBuf>,
+    /// The Rust files with a string that leads to the file. The tests of who compiles one can open it when they run.
+    pub(crate) through: BTreeSet<PathBuf>,
 }
 
 /// A symlink, and a path it leads to, in lower case where the disk ignores case.
@@ -46,6 +48,8 @@ pub(crate) struct Sources<'a> {
     workspace: &'a Workspace,
     blind: bool,
     links: Vec<Link>,
+    /// The links that lead to each path.
+    links_to: BTreeMap<PathBuf, Vec<usize>>,
     /// By where the file is. A symlink to a file is one more, as rustc reads its paths from where the link is.
     read: Vec<(PathBuf, Named)>,
     /// The files of each build script, with its node.
@@ -53,29 +57,26 @@ pub(crate) struct Sources<'a> {
 }
 
 impl<'a> Sources<'a> {
-    /// The ones that can name one of `files`. Nothing below `ignore` can.
-    pub(crate) fn read(
-        top: &'a Path,
-        workspace: &'a Workspace,
-        listed: repo::Listed,
-        files: &[&Path],
-        ignore: &[PathBuf],
-    ) -> anyhow::Result<Self> {
+    /// The ones that can name one of `files`.
+    pub(crate) fn read(top: &'a Path, workspace: &'a Workspace, listed: repo::Listed, files: &[&Path]) -> anyhow::Result<Self> {
         let blind = repo::case_blind(top);
         let repo::Listed { rust, mut links, ignored } = listed;
-        let mut candidates: Vec<PathBuf> = rust.into_iter().chain(ignored).collect();
-        candidates.retain(|f| !ignore.iter().any(|i| f.starts_with(i)));
-        // One that leads out of the repository is left out, such as a fixture's `cwd -> /`: a path back in through it would name
-        // where the checkout is.
+        let candidates: Vec<PathBuf> = rust.into_iter().chain(ignored).collect();
+        // One that leads out of the repository is left out, such as a fixture's `cwd -> /`, but not one that names the checkout
+        // another way. Only a path that ends as one here is looked up: a disk that isn't there can take long to say so.
         let around = lower(top, blind);
-        links.retain(|(_, to)| to.starts_with(&around));
+        links.retain(|(_, to)| to.starts_with(&around) || ends_here(top, to));
         // Also where it ends, past the links on its way.
-        let ends: Vec<Link> = links.iter().filter_map(|(link, _)| Some((link.clone(), lower(&link.canonicalize().ok()?, blind)))).collect();
+        let ends: Vec<Link> = links.iter().filter_map(|(link, to)| Some((link.clone(), lower(&end(link, to)?, blind)))).collect();
         links.extend(ends);
         links.retain(|(_, to)| to.starts_with(&around));
         links.sort();
         links.dedup();
-        let mut sources = Self { top, workspace, blind, links, read: Vec::new(), scripts: Vec::new() };
+        let mut links_to: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+        for (i, (_, to)) in links.iter().enumerate() {
+            links_to.entry(to.clone()).or_default().push(i);
+        }
+        let mut sources = Self { top, workspace, blind, links, links_to, read: Vec::new(), scripts: Vec::new() };
 
         let fold = |name: &str| if blind { name.to_lowercase() } else { name.to_owned() };
         let mut names = BTreeSet::new();
@@ -84,21 +85,42 @@ impl<'a> Sources<'a> {
         }
         let mut seen: BTreeSet<PathBuf> = candidates.iter().cloned().collect();
         let mut read = read_all(&candidates, &names, blind)?;
+        // Any file can hold Rust, and only the `.rs` ones were read.
+        let is_other = |f: &PathBuf| f.extension().is_none_or(|e| e != "rs") && f.starts_with(top) && f.is_file();
+        for Root { file, .. } in workspace.roots.iter().filter(|r| is_other(&r.file)) {
+            read.extend(parse(file)?.filter(|_| seen.insert(file.clone())).map(|named| (file.clone(), named)));
+        }
         while let Some((file, named)) = read.pop() {
-            // An `include!` reads Rust from any file, and only the `.rs` ones were read.
-            let takes = named.takes(&slashed(file.parent().unwrap_or(top)), "", false).into_iter().map(PathBuf::from);
-            let others = takes.filter(|f| f.extension().is_none_or(|e| e != "rs") && f.starts_with(top) && f.is_file());
-            for other in others.filter(|f| seen.insert(f.clone())) {
+            for other in sources.takes(&file, &named).into_iter().filter(|f| is_other(f) && seen.insert(f.clone())) {
                 read.extend(parse(&other)?.map(|named| (other, named)));
             }
             sources.read.push((file, named));
         }
         for Root { node, file, script } in &workspace.roots {
             if *script {
-                sources.scripts.push((*node, script_files(file)?));
+                let files = sources.script_files(file)?;
+                sources.scripts.push((*node, files));
             }
         }
         Ok(sources)
+    }
+
+    /// The files that `file` takes in as Rust. Not each is there.
+    fn takes(&self, file: &Path, named: &Named) -> Vec<PathBuf> {
+        let place = Place { dir: &slashed(file.parent().unwrap_or(self.top)), package: &self.package(file) };
+        named.takes(place, &file.file_stem().unwrap_or_default().to_string_lossy()).into_iter().map(PathBuf::from).collect()
+    }
+
+    /// The files of a build script, from its root: the modules and the `include!`s that can be read.
+    fn script_files(&self, root: &Path) -> anyhow::Result<Vec<(PathBuf, Named)>> {
+        let (mut files, mut left) = (Vec::new(), vec![root.to_owned()]);
+        let mut seen: BTreeSet<PathBuf> = left.iter().cloned().collect();
+        while let Some(file) = left.pop() {
+            let Some(named) = parse(&file)? else { continue };
+            left.extend(self.takes(&file, &named).into_iter().filter(|f| f.is_file() && seen.insert(f.clone())));
+            files.push((file, named));
+        }
+        Ok(files)
     }
 
     /// `path`, and every other path that a symlink in the repository gives it. A link counts once on each way, and of those that
@@ -109,7 +131,10 @@ impl<'a> Sources<'a> {
         let mut at = 0;
         while let Some((alias, used)) = aliases.get(at).cloned() {
             let place = lower(&alias.path, self.blind);
-            for (i, (link, to)) in self.links.iter().enumerate().filter(|(i, (_, to))| place.starts_with(to) && !used.contains(i)) {
+            let mut links: Vec<usize> = place.ancestors().filter_map(|to| self.links_to.get(to)).flatten().copied().collect();
+            links.sort_unstable();
+            for i in links.into_iter().filter(|i| !used.contains(i)) {
+                let (link, to) = &self.links[i];
                 let around = lower(link, self.blind).starts_with(to);
                 if around && alias.around {
                     continue;
@@ -176,11 +201,14 @@ impl<'a> Sources<'a> {
             for (place, package, dir, named) in &sources {
                 let leads = named.leads(Place { dir, package }, &targets);
                 let Some(&first) = leads.keys().next() else { continue };
+                let opens = leads.iter().any(|(&target, leads)| *leads == Leads::Text && targets.changed(target));
+                readers.through.extend(opens.then(|| (*place).clone()));
                 more.push((slashed(place), package.clone(), origin[first]));
                 // Found through a link to a directory above it, its `..` still goes up from where the directory is.
                 let (dir, name) = (place.parent().unwrap_or(self.top), place.file_name().unwrap_or_default());
                 for other in self.aliases(dir)?.into_iter().skip(1).map(|a| a.path.join(name)) {
                     readers.may.extend(affected::owner(nodes, &other));
+                    readers.through.extend(opens.then(|| other.clone()));
                     more.push((slashed(&other), self.package(&other), origin[first]));
                 }
                 let Some(owner) = affected::owner(nodes, place) else { continue };
@@ -219,19 +247,32 @@ impl<'a> Sources<'a> {
                 readers.may.insert(*node);
             }
         }
+        self.read_by_scripts(files, &targets, &origin, &mut readers);
+        Ok(readers)
+    }
+
+    /// Adds the packages whose build scripts read one of `files`. Each of `targets` stands for the file at its place in `origin`.
+    fn read_by_scripts(&self, files: &[&Path], targets: &Targets, origin: &[&Path], readers: &mut Readers) {
+        let nodes = &self.workspace.nodes;
         for (node, script) in &self.scripts {
             let Some(own) = &nodes[*node].dir else { continue };
-            // What it tells cargo to watch says which files, once it ran.
-            if files.iter().any(|f| !f.starts_with(own)) && script.iter().any(|(_, named)| named.climbs()) {
+            let is_own = |file: &Path| affected::owner(nodes, file) == Some(*node);
+            // One goes up to a file of another package, or that is in a directory below its own. What it tells cargo to watch says
+            // which files, once it ran.
+            let climbs = script.iter().any(|(_, named)| named.climbs());
+            if files.iter().any(|f| !is_own(f) && (climbs || f.starts_with(own))) {
                 readers.may.insert(*node);
             }
             for (file, named) in script {
                 let dir = file.parent().unwrap_or(own);
-                if let Some((target, _)) = targets.at(&slashed(file)).filter(|_| !file.starts_with(own)) {
+                if let Some((target, _)) = targets.at(&slashed(file)).filter(|_| !is_own(file)) {
                     readers.sure.entry(*node).or_default().insert(origin[target].to_owned());
                 }
-                for (target, read) in named.script_reads(&slashed(own), &slashed(dir), &targets) {
+                for (target, read) in named.script_reads(&slashed(own), &slashed(dir), targets) {
                     let file = origin[target];
+                    if is_own(file) {
+                        continue;
+                    }
                     readers.sure.entry(*node).or_default().insert(file.to_owned());
                     // One that only ends the same is another file, if the path leads to one from here.
                     if read.exact || !(own.join(&read.path).exists() || dir.join(&read.path).exists()) {
@@ -240,7 +281,6 @@ impl<'a> Sources<'a> {
                 }
             }
         }
-        Ok(readers)
     }
 }
 
@@ -250,7 +290,7 @@ fn is_notice(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     // Both ways to spell a license.
     let known = ["licen", "copying", "notice", "readme", "changelog"].iter().any(|n| name.starts_with(n));
-    known && path.extension().is_none_or(|e| e != "rs")
+    known && path.extension().is_none_or(|e| e == "md" || e == "txt")
 }
 
 /// Those of `files` that can name one of `names`: they have an include, a `path = "..."` or one of the names in them.
@@ -328,18 +368,20 @@ fn parse(file: &Path) -> anyhow::Result<Option<Named>> {
     Ok(text(file)?.map(|text| Named::of(&String::from_utf8_lossy(&text))))
 }
 
-/// The files of a build script, from its root: the modules and the `include!`s that can be read.
-fn script_files(root: &Path) -> anyhow::Result<Vec<(PathBuf, Named)>> {
-    let (mut files, mut left) = (Vec::new(), vec![root.to_owned()]);
-    let mut seen: BTreeSet<PathBuf> = left.iter().cloned().collect();
-    while let Some(file) = left.pop() {
-        let Some(named) = parse(&file)? else { continue };
-        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-        let takes = named.takes(&slashed(file.parent().unwrap_or(root)), &stem, true);
-        left.extend(takes.into_iter().map(PathBuf::from).filter(|f| f.is_file() && seen.insert(f.clone())));
-        files.push((file, named));
-    }
-    Ok(files)
+/// Whether `path` ends as one below `top` does, or in the name of `top`. The last part may be gone.
+fn ends_here(top: &Path, path: &Path) -> bool {
+    let parts: Vec<_> = path.iter().skip(1).collect();
+    let here = |end: &[&std::ffi::OsStr]| {
+        let end = top.join(end.iter().collect::<PathBuf>());
+        end.symlink_metadata().is_ok() || end.parent().is_some_and(|dir| dir != top && dir.is_dir())
+    };
+    let name = top.file_name().unwrap_or_default();
+    parts.last().is_some_and(|last| last.eq_ignore_ascii_case(name)) || (0..parts.len()).any(|i| here(&parts[i..]))
+}
+
+/// Where a symlink ends that leads `to` there, also when no file is there now.
+fn end(link: &Path, to: &Path) -> Option<PathBuf> {
+    link.canonicalize().ok().or_else(|| Some(to.parent()?.canonicalize().ok()?.join(to.file_name()?)))
 }
 
 fn lower(path: &Path, blind: bool) -> PathBuf {

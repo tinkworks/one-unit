@@ -900,7 +900,7 @@ fn affected_builds_the_crate_that_names_a_deleted_file_of_another_with_a_path() 
     fs::remove_file(ws.dir.join("base/src/shared.rs")).unwrap();
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, app, lone"), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy base, lone, app"), "{err}");
 
     // Behind a feature that is off, `lone` builds and still names it.
     ws.reset();
@@ -912,7 +912,7 @@ fn affected_builds_the_crate_that_names_a_deleted_file_of_another_with_a_path() 
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("base/src/shared.rs is gone and a `mod`"), "{err}");
-    assert!(last(&err).contains("clippy app, lone)"), "{err}");
+    assert!(last(&err).contains("clippy and test base, lone; clippy app)"), "{err}");
 }
 
 #[test]
@@ -1038,7 +1038,7 @@ fn affected_wont_pass_a_deleted_file_that_an_include_under_another_name_reads() 
     fs::remove_file(ws.dir.join("lone/data.txt")).unwrap();
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
-    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone, app, base ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy app, lone, base ("), "{err}");
     ws.reset();
 
     // A macro that takes the include as a token.
@@ -1479,6 +1479,196 @@ fn affected_fails_when_a_changed_file_breaks_a_crate_that_takes_it() {
     fails("test base, lone");
 }
 
+/// Who opens a file only when it runs builds without it, so its tests have to run, for a deleted file too.
+#[cfg(unix)]
+#[test]
+fn affected_tests_who_opens_a_changed_or_deleted_file_when_it_runs() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new("opened");
+    let test = |path: &str| format!("#[test]\nfn same() {{\n    assert_eq!(std::fs::read({path}).unwrap(), b\"data\\n\");\n}}\n");
+    let fails = |file: &str, step: &str| {
+        for gone in [true, false] {
+            ws.write(file, "other\n");
+            if gone {
+                fs::rename(ws.dir.join(file), ws.dir.join(format!("{file}.old"))).unwrap();
+            }
+            let (code, err) = ws.affected(&["main"]);
+            assert_eq!(code, Some(1), "{file}, {gone}: {err}");
+            assert!(last(&err).contains(step), "{file}, {gone}: {err}");
+            ws.reset();
+        }
+    };
+    ws.write("base/data.txt", "data\n");
+    ws.write("base/d/x.txt", "data\n");
+    ws.write("lone/src/lib.rs", &test("\"../base/data.txt\""));
+    ws.write("lone/tests/t.rs", &test("format!(\"{}/../base/d/x.txt\", env!(\"CARGO_MANIFEST_DIR\"))"));
+    ws.commit("opened");
+    fails("base/data.txt", "test base, lone");
+    fails("base/d/x.txt", "test base, lone");
+    // What is ignored of the change isn't who reads the rest of it.
+    ws.write("base/data.txt", "other\n");
+    assert_eq!(ws.affected(&["main", "--ignore", "lone"]).0, Some(1));
+    ws.reset();
+
+    // Through a symlink that names the directory another way.
+    fs::remove_file(ws.dir.join("lone/tests/t.rs")).unwrap();
+    symlink(&ws.dir, ws.root.join("other-name")).unwrap();
+    symlink(ws.root.join("other-name/base/data.txt"), ws.dir.join("lone/linked.txt")).unwrap();
+    ws.write("lone/src/lib.rs", &test("\"linked.txt\""));
+    ws.commit("linked");
+    fails("base/data.txt", "test base, lone");
+    fs::remove_file(ws.dir.join("lone/linked.txt")).unwrap();
+
+    // In a module of a file that it takes from a third crate, where only rustc says which modules there are.
+    ws.write("app/src/m/mod.rs", "mod n;\n");
+    let only = "if env!(\"CARGO_PKG_NAME\") == \"lone\" { \"../base/data.txt\" } else { \"Cargo.toml\" }";
+    ws.write(
+        "app/src/m/n.rs",
+        &format!("#[test]\nfn opens() {{\n    let path = {only};\n    assert_ne!(std::fs::read(path).unwrap(), b\"other\\n\");\n}}\n"),
+    );
+    ws.write("app/src/lib.rs", "mod m;\n");
+    ws.write("lone/src/lib.rs", "#[path = \"../../app/src/m/mod.rs\"]\nmod m;\n");
+    ws.commit("module");
+    fails("base/data.txt", "test app, base, lone");
+    ws.write("app/src/m/n.rs", "");
+
+    // In Rust that isn't in a `.rs` file.
+    ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.inc\"\n");
+    let include = "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/c.inc\"));\n";
+    for (lib, file) in [("", "lib.inc"), ("#[path = \"b.inc\"]\nmod b;\n", "b.inc"), (include, "c.inc")] {
+        ws.write("lone/src/lib.inc", lib);
+        ws.write(&format!("lone/src/{file}"), &test("\"../base/data.txt\""));
+        ws.commit(file);
+        fails("base/data.txt", "test base, lone");
+    }
+
+    // A test of another crate, with a module that opens it.
+    ws.write("lone/src/lib.inc", "");
+    ws.write("app/shared/t.rs", "mod h;\n");
+    ws.write("app/shared/h.rs", "");
+    ws.write(
+        "lone/Cargo.toml",
+        "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.inc\"\n\n[[test]]\nname = \"t\"\npath = \"../app/shared/t.rs\"\n",
+    );
+    ws.commit("manifest");
+    ws.write("app/shared/h.rs", "#[test]\nfn fails() {\n    panic!()\n}\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).contains("test app, lone"), "{err}");
+}
+
+/// A package at the root has its members below its own directory, so nothing in it goes up to their files.
+#[test]
+fn affected_runs_the_build_script_of_the_root_package_for_a_members_file() {
+    let ws = Ws::new("root-script");
+    let root = "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n";
+    ws.write("Cargo.toml", &format!("{root}[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\n"));
+    ws.write("src/lib.rs", "");
+    ws.write("base/d/x.txt", "data\n");
+    let check = "for file in std::fs::read_dir(dir).unwrap() {\n        assert_eq!(std::fs::read(file.unwrap().path()).unwrap(), b\"data\\n\");\n    }";
+    let told = "println!(\"cargo::rerun-if-changed={}\", dir.display());\n    ";
+    for (told, dir) in [
+        (told, "std::path::PathBuf::from(\"base/d\")"),
+        // Cargo runs it again for any file below the package.
+        ("", "std::path::PathBuf::from(\"base\").join(\"d\")"),
+        (told, "std::path::PathBuf::from(format!(\"{}/{}\", \"base\", \"d\"))"),
+    ] {
+        ws.write("build.rs", &format!("fn main() {{\n    let dir = {dir};\n    {told}{check}\n}}\n"));
+        ws.lock();
+        ws.commit(dir);
+        for file in ["base/d/x.txt", "base/d/y.txt"] {
+            ws.write(file, "other\n");
+            let (code, err) = ws.affected(&["main"]);
+            assert_eq!(code, Some(1), "{dir}: {err}");
+            assert!(last(&err).contains("clippy base, ") && last(&err).contains("root"), "{dir}: {err}");
+            ws.reset();
+        }
+    }
+
+    // It names the directory, and cargo may have an old run of it.
+    ws.write(
+        "build.rs",
+        &format!("fn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    let dir = \"base/d\";\n    {check}\n}}\n"),
+    );
+    ws.commit("not told");
+    assert_eq!(ws.affected(&["HEAD~1"]).0, Some(0));
+    ws.write("base/d/x.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("the build script of root names it without"), "{err}");
+    ws.reset();
+
+    // What it makes of the file only its tests see.
+    ws.write("src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(env!(\"DATA\"), \"data\");\n}\n");
+    ws.write("build.rs", "fn main() {\n    let path = std::path::Path::new(\".\").join(format!(\"b{}e\", \"as\")).join(\"d\").join(\"x\").with_extension(\"txt\");\n    println!(\"cargo::rustc-env=DATA={}\", std::fs::read_to_string(path).unwrap().trim());\n}\n");
+    ws.commit("made");
+    ws.write("base/d/x.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).contains("test base, root"), "{err}");
+}
+
+/// Its tests are nobody's to run, so what it reads is vouched for by no step.
+#[test]
+fn affected_wont_pass_a_file_that_a_path_crate_outside_the_workspace_reads_by_a_macros_path() {
+    let ws = Ws::new("outside-reads");
+    ws.with_vendor();
+    ws.write("lone/data.txt", "data\n");
+    ws.write("vendor/mid/src/lib.rs", "macro_rules! at {\n    ($n:ident) => {\n        concat!(\"../../../lone/\", stringify!($n), \".txt\")\n    };\n}\n\npub fn mid() -> u32 {\n    base::answer() + include_str!(at!(data)).len() as u32\n}\n");
+    ws.commit("reads");
+    ws.write("lone/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("nothing runs the tests of mid, which read lone/data.txt"), "{err}");
+}
+
+/// Who only may have read a changed file is tested when what rustc read, or what the build script printed, is gone.
+#[cfg(unix)]
+#[test]
+fn affected_tests_who_cant_be_asked_what_it_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("cant-ask");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let shim = ws.root.join("cargo");
+    let text = format!(
+        "#!/bin/sh\n\"{cargo}\" \"$@\"\ns=$?\nif [ \"$1\" = clippy ]; then find '{}' {{}} -delete; fi\nexit $s\n",
+        ws.target.display()
+    );
+    ws.write("base/data.txt", "data\n");
+    let include = "macro_rules! at {\n    () => {\n        \"lib.rs\"\n    };\n}\n\npub const T: &str = include_str!(at!());\n";
+    let script = "fn main() {\n    let up = std::path::Path::new(\"..\").join(\"app\").canonicalize().unwrap();\n    println!(\"cargo::rerun-if-changed={}\", up.display());\n}\n";
+    for (lib, build, gone, tested) in [
+        ("", script, "\\( -name stdout -o -name output \\)", "base, lone; clippy app"),
+        (include, "fn main() {}\n", "-name '*.d'", "app, base, lone"),
+    ] {
+        ws.write("lone/src/lib.rs", lib);
+        ws.write("lone/build.rs", build);
+        ws.commit(gone);
+        ws.write("base/data.txt", "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(last(&err).contains("clippy and test base; clippy app, lone"), "{err}");
+        fs::write(&shim, text.replace("{}", gone)).unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, err) = ws.affected_with(".", &["main"], &[("CARGO", shim.to_str().unwrap())]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(last(&err).contains(&format!("clippy and test {tested}")), "{gone}: {err}");
+        ws.reset();
+    }
+}
+
+/// Git lists the untracked files while cargo resolves, which can make `Cargo.lock`.
+#[test]
+fn affected_counts_a_lock_file_that_cargo_makes_while_it_looks() {
+    let ws = Ws::new("lock-made");
+    fs::remove_file(ws.dir.join("Cargo.lock")).unwrap();
+    ws.commit("no lock");
+    let (code, err) = ws.affected(&["main"]);
+    assert!(!last(&err).contains("nothing changed"), "{err}");
+    assert_eq!(code, Some(125), "{err}");
+    assert!(ws.dir.join("Cargo.lock").is_file());
+}
+
 /// A `..` past a symlink goes up from where that leads, and a build script can put its path together.
 #[cfg(unix)]
 #[test]
@@ -1580,8 +1770,8 @@ fn affected_reads_many_symlinks_once_and_selects_nobody_for_one_that_leads_aroun
     assert!(last(&err).contains("test base, lone ("), "{err}");
     ws.reset();
 
-    // Any other file counts, as a test may list the directory.
-    symlink("../base/data.txt", ws.dir.join("lone/data.txt")).unwrap();
+    // Any other file counts, as a test may list the directory, also one that only has such a name.
+    symlink("../base/data.txt", ws.dir.join("lone/licenses.json")).unwrap();
     ws.commit("data");
     ws.write("base/data.txt", "other\n");
     let (code, err) = ws.affected(&["main"]);

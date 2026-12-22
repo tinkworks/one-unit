@@ -64,6 +64,8 @@ pub struct Named {
     mods: BTreeSet<String>,
     inline: BTreeSet<String>,
     climbs: bool,
+    /// A macro has an `include!` whose path can't be read: any string here may be it.
+    any_code: bool,
 }
 
 /// Where a file is, `/` between the parts: its directory and its package's.
@@ -215,6 +217,9 @@ enum Piece {
     Unknown,
 }
 
+/// A `concat!` this deep in others isn't read, as each takes a part of the stack.
+const MAX_DEPTH: usize = 32;
+
 /// A file as the lexer reads it.
 struct Text {
     clean: Vec<u8>,
@@ -258,8 +263,8 @@ impl Text {
         Some(close(&self.code, at, self.code[at], shut))
     }
 
-    /// The pieces of the path between `from` and `to`.
-    fn pieces(&self, from: usize, to: usize) -> Vec<Piece> {
+    /// The pieces of the path between `from` and `to`, `depth` calls down.
+    fn pieces(&self, from: usize, to: usize, depth: usize) -> Vec<Piece> {
         let mut from = skip_space(&self.code, from).min(to);
         let mut to = from + self.code[from..to].trim_ascii_end().len();
         if self.code[from..to].ends_with(b",") {
@@ -283,21 +288,21 @@ impl Text {
             return vec![Piece::Unknown];
         }
         match name {
-            "concat" if !self.own_concat => {
+            "concat" if !self.own_concat && depth < MAX_DEPTH => {
                 let (mut pieces, mut start, mut at) = (Vec::new(), open + 1, open + 1);
                 while at < to - 1 {
                     if self.code[at] == b',' {
-                        pieces.extend(self.pieces(start, at));
+                        pieces.extend(self.pieces(start, at, depth + 1));
                         start = at + 1;
                     }
                     at = self.shut(at).unwrap_or(at + 1);
                 }
                 if skip_space(&self.code, start) < to - 1 {
-                    pieces.extend(self.pieces(start, to - 1));
+                    pieces.extend(self.pieces(start, to - 1, depth + 1));
                 }
                 pieces
             }
-            "env" => vec![match &self.pieces(open + 1, to - 1)[..] {
+            "env" => vec![match &self.pieces(open + 1, to - 1, depth + 1)[..] {
                 [Piece::Text(name)] if name == "CARGO_MANIFEST_DIR" => Piece::Package,
                 [Piece::Text(name)] if name == "OUT_DIR" => Piece::Out,
                 _ => Piece::Unknown,
@@ -366,7 +371,7 @@ impl Named {
                 if let Some(end) = text.shut(open).filter(|_| code.get(bang) == Some(&b'!')) {
                     let from = text.quotes.partition_point(|q| q.0 < open);
                     read.extend(text.quotes[from..].iter().take_while(|q| q.1 < end).map(|q| q.0));
-                    named.include(&text.pieces(open + 1, end - 1), how, in_rules(at));
+                    named.include(&text.pieces(open + 1, end - 1, 0), how, in_rules(at));
                 } else if let Some(public) = platforms::use_of(code, at) {
                     if ident(code, bang) == "as" {
                         let (alias, _) = mod_name(code, skip_space(code, bang + 2));
@@ -393,6 +398,8 @@ impl Named {
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
         for &quote in text.quotes.iter().filter(|q| !read.contains(&q.0)) {
             let string = text.string(quote);
+            // Rust that a build script writes, with a path that goes up.
+            named.climbs |= string.contains('\n') && string.contains("../");
             if attributes.contains(&quote.0) {
                 named.write(&string, How::Module, if in_rules(quote.0) { From::Anywhere } else { From::File });
             } else if !string.contains('\n') && string.len() < 4096 {
@@ -400,7 +407,11 @@ impl Named {
                 for path in [Some(&*string), string.rsplit_once('=').map(|(_, path)| path)].into_iter().flatten() {
                     let ups = path.split(['/', '\\']).any(|part| part == "..");
                     named.climbs |= ups && (path.contains('{') || walk(path).1.is_empty());
-                    named.write(path, How::Text, From::Either);
+                    // In the text of a `format!`, a variable before the path is taken for the package's directory.
+                    match path.rsplit_once('}').and_then(|(_, rest)| rest.split_once('/')) {
+                        Some((_, rest)) => named.write(rest, How::Text, From::Package),
+                        None => named.write(path, How::Text, From::Either),
+                    }
                 }
             }
         }
@@ -421,6 +432,7 @@ impl Named {
             [Piece::Out, rest @ ..] if texts(rest).is_some_and(|t| !t.contains("..")) => {}
             _ => {
                 let end = pieces.last().and_then(|p| if let Piece::Text(text) = p { Some(text.clone()) } else { None });
+                self.any_code |= how == How::Code;
                 self.built.push(Built { end, elsewhere: rules });
             }
         }
@@ -487,46 +499,39 @@ impl Named {
         self.climbs
     }
 
-    /// The files that this one, at `dir`, takes in as Rust, as far as they can be read: what an `include!` names, and if `mods`
-    /// where the file of a module can be. Not each is there.
-    pub fn takes(&self, dir: &str, stem: &str, mods: bool) -> Vec<String> {
+    /// The files that this one, at `place`, takes in as Rust, as far as they can be read: what an `include!` or a `#[path]`
+    /// names, and where the file of a module can be. Not each is there.
+    pub fn takes(&self, place: Place<'_>, stem: &str) -> Vec<String> {
         let mut files = Vec::new();
-        let base = parts(dir, false);
-        for w in self.written.iter().filter(|w| w.how == How::Code || (mods && w.how == How::Module)) {
-            let start = if w.absolute { Some(&[][..]) } else { above(&base, w.up) };
-            if let Some(start) = start.filter(|_| w.from == From::File) {
-                files.push([start, &w.tail].concat());
-            }
+        let [base, package] = [place.dir, place.package].map(|d| parts(d, false));
+        // Also below an inline module.
+        let mut dirs = vec![base.clone(), [&base[..], &[stem.to_owned()]].concat()];
+        let inline = self.inline.iter().flat_map(|m| dirs.iter().map(|d| [&d[..], std::slice::from_ref(m)].concat()));
+        dirs.extend(inline.collect::<Vec<_>>());
+        for w in self.written.iter().filter(|w| matches!(w.how, How::Code | How::Module) || (self.any_code && w.how == How::Text)) {
+            let starts = match w.from {
+                _ if w.absolute => &[Vec::new()][..],
+                From::Package => std::slice::from_ref(&package),
+                _ if w.how == How::Module => &dirs,
+                _ => std::slice::from_ref(&base),
+            };
+            files.extend(starts.iter().filter_map(|start| Some([above(start, w.up)?, &w.tail].concat())));
         }
-        if mods {
-            let mut dirs = vec![base.clone(), [&base[..], &[stem.to_owned()]].concat()];
-            dirs.extend(
-                self.inline
-                    .iter()
-                    .flat_map(|m| dirs.iter().map(|d| [&d[..], std::slice::from_ref(m)].concat()).collect::<Vec<_>>())
-                    .collect::<Vec<_>>(),
-            );
-            for (dir, module) in dirs.iter().flat_map(|d| self.mods.iter().map(move |m| (d, m))) {
-                files.push([&dir[..], &[format!("{module}.rs")]].concat());
-                files.push([&dir[..], &[module.clone(), "mod.rs".to_owned()]].concat());
-            }
+        for (dir, module) in dirs.iter().flat_map(|d| self.mods.iter().map(move |m| (d, m))) {
+            files.push([&dir[..], &[format!("{module}.rs")]].concat());
+            files.push([&dir[..], &[module.clone(), "mod.rs".to_owned()]].concat());
         }
         files.into_iter().map(|parts| format!("/{}", parts.join("/"))).collect()
     }
 
     /// The paths of files that a build script in `package` may read, whichever file of it writes them (each string is one, also
     /// below a variable's directory, as in `format!("{dir}/x")`), with what each leads to. A string that names a directory
-    /// above it, outside the package, leads to it too.
+    /// above a file leads to it too.
     pub fn script_reads(&self, package: &str, dir: &str, targets: &Targets) -> BTreeMap<usize, ScriptRead> {
         let mut found: BTreeMap<usize, ScriptRead> = BTreeMap::new();
         let [dir, package] = [dir, package].map(|d| parts(d, targets.blind));
         for w in &self.written {
-            // In the text of a `format!`, only what is after a variable shows.
-            let mut tail: Vec<String> = w.tail.iter().map(|p| fold(p, targets.blind)).collect();
-            let mut whole = true;
-            if let Some(at) = tail.iter().rposition(|p| p.contains(['{', '}'])) {
-                (tail, whole) = (tail.split_off(at + 1), false);
-            }
+            let tail: Vec<String> = w.tail.iter().map(|p| fold(p, targets.blind)).collect();
             let Some(name) = tail.last() else { continue };
             for &i in targets.by_name.get(name).into_iter().flatten() {
                 let (path, compiled) = &targets.files[i];
@@ -534,22 +539,20 @@ impl Named {
                     continue;
                 }
                 let start = &path[..path.len() - tail.len()];
-                let exact = whole && w.from != From::Anywhere && w.starts(start, &dir, &package);
+                let exact = w.from != From::Anywhere && w.starts(start, &dir, &package);
                 let read = ScriptRead { exact, path: [&".".to_owned()].into_iter().chain(&tail).cloned().collect::<Vec<_>>().join("/") };
                 let best = found.entry(i).or_insert_with(|| read.clone());
                 if exact && !best.exact {
                     *best = read;
                 }
             }
-            for (i, _) in targets.through(&tail).filter(|(_, start)| whole && w.starts(start, &dir, &package)) {
+            for (i, _) in targets.through(&tail).filter(|(_, start)| w.starts(start, &dir, &package)) {
                 found.entry(i).or_insert(ScriptRead { exact: true, path: String::new() });
             }
-            if whole && w.up > 0 {
-                for (i, (path, compiled)) in targets.files.iter().enumerate() {
-                    let below = |base: &[String]| above(base, w.up).is_some_and(|b| path.starts_with(&[b, &tail].concat()));
-                    if !compiled && (below(&dir) || below(&package)) && !path.starts_with(&package) {
-                        found.entry(i).or_insert(ScriptRead { exact: true, path: String::new() });
-                    }
+            let named = [&dir, &package].map(|base| above(base, w.up).map(|b| [b, &tail].concat()));
+            for (i, (path, compiled)) in targets.files.iter().enumerate() {
+                if !compiled && named.iter().flatten().any(|named| path.starts_with(named)) {
+                    found.entry(i).or_insert(ScriptRead { exact: true, path: String::new() });
                 }
             }
         }
@@ -632,6 +635,8 @@ mod tests {
             // A test reads it when it runs, from its package.
             ("fn a() { std::fs::read(\"../a/x.txt\"); }", Some(Leads::Text)),
             ("fn a() { std::fs::read(\"a/x.txt\"); }", None),
+            ("fn a() { std::fs::read(format!(\"{}/../a/x.txt\", env!(\"CARGO_MANIFEST_DIR\"))); }", Some(Leads::Text)),
+            ("fn a() { std::fs::read(format!(\"{dir}/x.txt\")); }", None),
         ] {
             assert_eq!(leads(text, "a/x.txt"), answer, "{text}");
         }
@@ -733,15 +738,33 @@ mod tests {
             ("fn main() { println!(\"cargo::rerun-if-changed={dir}/../a/{x}\"); }", true),
             ("fn main() { read(dir.join(\"..\").join(x)); }", true),
             ("fn main() { read(dir.parent().unwrap().join(x)); }", true),
+            ("fn main() { write(\"fn a() {\\n    include_str!(\\\"{dir}/../a/x.txt\\\"); }\"); }", true),
             ("fn main() { read(\"../a/in/x.txt\"); }", false),
             ("fn main() { read(format!(\"{dir}/x.txt\")); }", false),
             ("struct S { parent: u8 } // \"..\"", false),
         ] {
             assert_eq!(Named::of(text).climbs(), climbs, "{text}");
         }
-        let takes = Named::of("mod a; mod i { mod b; } include!(\"c.inc\"); #[path = \"d.rs\"] mod e;").takes("/w/b", "build", true);
-        for file in ["/w/b/a.rs", "/w/b/a/mod.rs", "/w/b/i/b.rs", "/w/b/build/a.rs", "/w/b/c.inc", "/w/b/d.rs"] {
-            assert!(takes.iter().any(|f| f == file), "{file}: {takes:?}");
+    }
+
+    #[test]
+    fn a_file_takes_in_others_as_rust() {
+        let text = "mod a; mod i { mod b; } include!(\"c.inc\"); #[path = \"d.rs\"] mod e; \
+                    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/f.inc\")); \"g.inc\"";
+        let place = Place { dir: "/w/b/x", package: "/w/b" };
+        let takes = Named::of(text).takes(place, "build");
+        for file in ["x/a.rs", "x/a/mod.rs", "x/i/b.rs", "x/build/a.rs", "x/c.inc", "x/d.rs", "x/i/d.rs", "f.inc"] {
+            assert!(takes.contains(&format!("/w/b/{file}")), "{file}: {takes:?}");
         }
+        assert!(!takes.contains(&"/w/b/x/g.inc".to_owned()));
+        // A macro may be handed it.
+        let text = "macro_rules! m { ($p:literal) => { include!($p); } } m!(\"g.inc\");";
+        assert_eq!(Named::of(text).takes(place, "build"), ["/w/b/x/g.inc"]);
+    }
+
+    #[test]
+    fn a_concat_in_many_others_takes_no_more_stack() {
+        let text = format!("const A: &str = include_str!({}\"../../a/x.txt\"{});", "concat!(".repeat(5000), ")".repeat(5000));
+        assert_eq!(leads(&text, "a/x.txt"), Some(Leads::May { elsewhere: false }));
     }
 }

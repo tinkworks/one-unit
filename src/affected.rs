@@ -143,12 +143,10 @@ impl Plan {
         self.path_crates.extend(others.cloned());
         self.path_crates.sort();
         self.path_crates.dedup();
-        self.add_builds(nodes, &(&users_of(nodes, &sure) | &readers.may));
-    }
-
-    /// Builds these too, with clippy.
-    pub(crate) fn add_builds(&mut self, nodes: &[Node], more: &BTreeSet<usize>) {
-        self.dependents.extend(members(nodes, more.clone()));
+        // One that is no member is built for who uses it.
+        let outside = readers.may.iter().copied().filter(|&i| !nodes[i].member).collect();
+        let builds = &(&users_of(nodes, &sure) | &users_of(nodes, &outside)) | &readers.may;
+        self.dependents.extend(members(nodes, builds));
         self.dependents.sort();
         self.dependents.dedup();
         self.dependents.retain(|k| !self.changed.contains(k));
