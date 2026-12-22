@@ -1986,6 +1986,28 @@ fn affected_cant_tell_when_a_deleted_file_is_named_by_a_build_script_or_a_target
             ),
             ("a format", own, &[("lone/build.rs", &script(format))]),
             (
+                "a format with a name from a module",
+                own,
+                &[
+                    ("lone/build.rs", &format!("mod help;\n\n{}", script("std::fs::read(format!(\"{}.txt\", help::NAME)).unwrap();"))),
+                    ("lone/help.rs", "pub const NAME: &str = \"data\";\n"),
+                ],
+            ),
+            (
+                "a copy in `OUT_DIR` from a listed directory",
+                "lone/pages/a.txt",
+                &[
+                    ("lone/pages/b.txt", ""),
+                    (
+                        "lone/build.rs",
+                        "fn main() {\n    let out = std::path::PathBuf::from(std::env::var(\"OUT_DIR\").unwrap());\n    \
+                         for file in std::fs::read_dir(\"pages\").unwrap().map(Result::unwrap) {\n        \
+                         std::fs::copy(file.path(), out.join(file.file_name())).unwrap();\n    }\n}\n",
+                    ),
+                    ("lone/src/lib.rs", &behind_x(&["pub const T: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/a.txt\"));"])),
+                ],
+            ),
+            (
                 "an inline package",
                 own,
                 &[
@@ -2028,6 +2050,42 @@ fn affected_cant_tell_when_a_build_script_puts_the_name_of_a_changed_file_togeth
         assert!(last(&err).contains("base/data.txt changed and the build script of lone names it without"), "{path}: {err}");
         ws.reset();
     }
+    // The name in a module of the script.
+    ws.write("lone/names.rs", "pub const NAME: &str = \"data\";\n");
+    ws.write(
+        "lone/build.rs",
+        &format!(
+            "mod names;\n\nfn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    \
+             let path = format!(\"../base/{{}}.txt\", names::NAME);\n    {check}\n}}\n"
+        ),
+    );
+    ws.commit("module");
+    // Cargo runs the script once.
+    ws.write("lone/README.md", "lone\n");
+    assert_eq!(ws.affected(&["main"]).0, Some(0));
+    ws.reset();
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    ws.reset();
+    // In a crate below the script's own package, with no `..`.
+    ws.write("base/sub/Cargo.toml", "[package]\nname = \"sub\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n");
+    ws.write("base/sub/src/lib.rs", "");
+    ws.write("base/sub/deep.txt", "data\n");
+    ws.write(
+        "base/build.rs",
+        &format!(
+            "fn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    \
+             let path = format!(\"sub/{{}}.txt\", \"deep\");\n    {check}\n}}\n"
+        ),
+    );
+    ws.commit("below");
+    ws.write("base/README.md", "base\n");
+    assert_eq!(ws.affected(&["main"]).0, Some(0));
+    ws.reset();
+    ws.write("base/sub/deep.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
 }
 
 /// What is like the cases above and can't lead to the file that is gone.

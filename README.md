@@ -247,7 +247,8 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   - a `#[path]` to it, or to a directory above a Rust file, and for a Rust file any string that leads to it;
   - the path of an `include!`, `include_str!` or `include_bytes!`, also under a name a `use` gives it. One whose path isn't
     written there (a macro's `$name`, `at!()`, `env!("X")`, a `concat!` that the file defines itself) may name any file that
-    ends as it does, and any file at all if its end isn't written either. One in `OUT_DIR` names none;
+    ends as it does, and any file at all if its end isn't written either. One in `OUT_DIR` may name a file of the same name,
+    as a build script can copy it there;
   - any string in a file with an include among a macro's tokens, or in a build script and its modules;
   - a string in the body of a `macro_rules!`, when some file hands a macro an include by its name (`m!(include_str)`);
   - the root file of a target, a `path` or `build` in a `Cargo.toml`, or a symlink to it or to a directory above it.
@@ -262,8 +263,8 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   A build script can also put the name of a file that isn't Rust together from its strings: a stem and an extension
   (`join("data").with_extension("txt")`), or the text of a `format!` with strings or numbers for its variables. That counts for
   a file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the script reads the
-  file only under a `cfg` or a feature: a name with a part from the environment, a listed directory or another program, or one
-  cut in another way (`["da", "ta.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion
+  file only under a `cfg` or a feature, or an earlier build left in `OUT_DIR` what it made of the file: a name with a part from
+  the environment, a listed directory or another program, or one cut in another way (`["da", "ta.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion
   is then 125, as the list names a path that doesn't exist.
 
   An include is among a macro's tokens when its name is anywhere in a macro call's
@@ -275,7 +276,8 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same, and in the files that
   one of those takes from another crate's directory. A crate that reads
   such a file as [below](#files-of-another-crate) is linted too, so an include that is compiled fails there. Not seen,
-  when a `cfg` turns the code off: a `concat!` that another file of the crate defines, a path that a procedural macro makes, and
+  when a `cfg` turns the code off: a `concat!` that another file of the crate defines, a path that a procedural macro makes or
+  that a macro puts together with `concat!` for an include it is handed, a module that a macro declares in a build script, and
   the build script of a crate that cargo didn't load when its manifest spells `build` in a rarer way (in an inline `package`
   table, or with an escape).
 - a file of another crate that an include, a `#[path]` or a manifest names, when rustc didn't read it for that crate (not when a

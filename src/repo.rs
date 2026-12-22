@@ -647,7 +647,9 @@ pub(crate) fn gone_but_named(
         let name = path.rsplit('/').next().unwrap_or(&path);
         // Of its own crate. The readers have the script of another one.
         if let Some(files) = dir.as_ref().and_then(|dir| scripts.get(dir)) {
-            let may = |n: &platforms::Names| n.writes_code() || (!is_rust && n.puts_together(name));
+            let all: Vec<&platforms::Names> = files.iter().filter_map(|f| read.get(f)?.as_ref()).collect();
+            let pieces = !is_rust && platforms::Names::put_together(&all, name);
+            let may = |n: &platforms::Names| n.writes_code() || pieces;
             by.extend(files.iter().filter(|f| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(may))));
         }
         let g_folded = PathBuf::from(&path);

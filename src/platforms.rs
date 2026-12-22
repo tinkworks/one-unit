@@ -684,8 +684,8 @@ impl Names {
         for (from, to) in paths.into_iter().filter(|&(from, to)| from < to && skip_space(code, from) < to) {
             let mut pieces = &text.pieces(from, to, 0)[..];
             if let [Piece::Out, rest @ ..] = pieces {
-                // What a build wrote is no file of ours, unless the path leaves its directory.
-                if rest.iter().all(|p| matches!(p, Piece::Text(text) if !text.contains(".."))) {
+                // What a build wrote. A script can copy a file there under its own name, so one of that name counts.
+                if rest.is_empty() {
                     continue;
                 }
             } else if let [Piece::Package, rest @ ..] = pieces {
@@ -698,13 +698,14 @@ impl Names {
             }
         }
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
+        let rules: Vec<&Tokens> = tokens.iter().filter(|t| t.rules).collect();
         for &quote in quotes {
             let string = text.string(quote);
             names.writes_code |= WRITTEN.iter().any(|w| string.contains(w));
             if attributes.contains(&quote.0) {
                 names.dirs.push(string.clone());
             }
-            if tokens.iter().any(|t| t.rules && t.open < quote.0 && quote.0 < t.shut) {
+            if rules.iter().any(|t| t.open < quote.0 && quote.0 < t.shut) {
                 names.bodies.push(string.clone());
             }
             names.strings.push((string, false));
@@ -768,11 +769,11 @@ impl Names {
         self.bodies.iter().any(|s| leads(s, &parts))
     }
 
-    /// Whether this, as a build script, can put the name of the file `name` together from its strings: the text of a `format!`
-    /// with others, or with numbers, for the variables (`format!("{table}.csv")`), or a stem and an extension
+    /// Whether a build script, given as its files, can put the name of the file `name` together from its strings: the text of a
+    /// `format!` with others, or with numbers, for the variables (`format!("{table}.csv")`), or a stem and an extension
     /// (`join("table").with_extension("csv")`).
-    pub fn puts_together(&self, name: &str) -> bool {
-        put_together(&self.strings.iter().map(|(s, _)| last(s)).collect(), name)
+    pub fn put_together(script: &[&Names], name: &str) -> bool {
+        put_together(&script.iter().flat_map(|n| &n.strings).map(|(s, _)| last(s)).collect(), name)
     }
 
     /// The names a private `use` in this file gives an include.
@@ -1121,7 +1122,7 @@ pub(crate) fn last(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Whether `name` can be put together from these strings ([`Names::puts_together`]), each the [`last`] part of one.
+/// Whether `name` can be put together from these strings ([`Names::put_together`]), each the [`last`] part of one.
 pub(crate) fn put_together(strings: &BTreeSet<&str>, name: &str) -> bool {
     let split = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty());
     split.is_some_and(|(stem, end)| strings.contains(stem) && (strings.contains(end) || strings.contains(format!(".{end}").as_str())))
@@ -2081,14 +2082,16 @@ version = "0.1.0"
             "\"c.txt\"",
             "concat!(env!(\"X\"), \"/c.txt\")",
             "concat!(\"c/\", \"b.txt\")",
-            "concat!(env!(\"OUT_DIR\"), \"/b.txt\")",
-            "concat!(env!(\"out_dir\"), \"/b.txt\")",
+            "concat!(env!(\"OUT_DIR\"), \"/c.txt\")",
+            "concat!(env!(\"out_dir\"), \"/c.txt\")",
             "env!(\"CARGO_BIN_EXE_b\")",
             "",
         ] {
             assert!(!leads(path), "{path}");
         }
         assert!(leads("concat!(env!(\"OUT_DIR\"), \"/../../a/b.txt\")"));
+        // A build script can copy it there.
+        assert!(leads("concat!(env!(\"OUT_DIR\"), \"/b.txt\")") && leads("concat!(env!(\"out_dir\"), \"/b.txt\")"));
         // The file's own `concat!` can make anything.
         let own = "macro_rules! concat { ($a:literal, $b:literal) => { $a }; }\nconst A: &str = include_str!(concat!(\"b.txt\", \"x\"));\n";
         assert!(Names::of(own).path("/w/a/b.txt"));
@@ -2106,7 +2109,7 @@ version = "0.1.0"
 
     #[test]
     fn a_build_script_can_put_a_name_together_from_its_strings() {
-        let can = |code: &str| Names::of(&format!("fn main() {{\n    {code};\n}}\n")).puts_together("a7.up.sql");
+        let can = |code: &str| Names::put_together(&[&Names::of(&format!("fn main() {{\n    {code};\n}}\n"))], "a7.up.sql");
         for code in [
             "for n in [\"a7\"] { read(format!(\"d/{n}.up.sql\")) }",
             "for n in 0..9 { read(format!(\"d/a{n:?}.up.sql\")) }",

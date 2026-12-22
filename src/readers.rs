@@ -303,13 +303,14 @@ impl<'a> Sources<'a> {
             // which files, once it ran.
             let climbs = script.iter().any(|(_, named)| named.climbs());
             let goes_up = climbs || script.iter().any(|(_, named)| named.goes_up());
+            let all: Vec<&Named> = script.iter().map(|(_, named)| named).collect();
             for file in files.iter().filter(|f| !is_own(f)) {
                 let below = file.starts_with(own);
                 if climbs || below {
                     readers.may.insert(*node);
                 }
                 let is_rust = file.extension().is_some_and(|e| e == "rs");
-                if !is_rust && (goes_up || below) && script.iter().any(|(_, named)| named.puts_together(&slashed(file), self.blind)) {
+                if !is_rust && (goes_up || below) && Named::put_together(&all, &slashed(file), self.blind) {
                     readers.sure.entry(*node).or_default().insert((*file).to_owned());
                     readers.scripts.insert((*node, (*file).to_owned()));
                 }

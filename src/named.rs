@@ -509,16 +509,16 @@ impl Named {
         self.written.iter().any(|w| w.up > 0)
     }
 
-    /// Whether a build script can put the name of the file at `path` together from the strings here, as
-    /// [`Names::puts_together`](crate::platforms::Names::puts_together) has it, and one names the directory it is in. `blind`: on
+    /// Whether a build script, given as its files, can put the name of the file at `path` together from its strings, as
+    /// [`Names::put_together`](crate::platforms::Names::put_together) has it, and one names the directory it is in. `blind`: on
     /// a disk that ignores case.
-    pub fn puts_together(&self, path: &str, blind: bool) -> bool {
+    pub fn put_together(script: &[&Named], path: &str, blind: bool) -> bool {
         let fold = |text: &str| if blind { text.to_lowercase() } else { text.to_owned() };
         let path = fold(path);
         let Some((above, name)) = path.rsplit_once('/') else { return false };
         let dir = platforms::last(above);
-        let ends: Vec<String> = self.ends.iter().map(|end| fold(end)).collect();
-        self.written.iter().flat_map(|w| &w.tail).any(|part| fold(part) == dir)
+        let ends: Vec<String> = script.iter().flat_map(|n| &n.ends).map(|end| fold(end)).collect();
+        script.iter().flat_map(|n| &n.written).flat_map(|w| &w.tail).any(|part| fold(part) == dir)
             && platforms::put_together(&ends.iter().map(String::as_str).collect(), name)
     }
 
@@ -757,9 +757,10 @@ mod tests {
             assert_eq!(found.get(&0).map(|r| r.exact), exact, "{text}");
         }
         let named = Named::of("fn main() { read(format!(\"../a/{}.TXT\", \"x\")); }");
-        assert!(named.puts_together("/w/a/x.TXT", false) && named.puts_together("/w/A/X.txt", true));
-        assert!(!named.puts_together("/w/a/x.txt", false) && !named.puts_together("/w/a/y.TXT", true));
-        assert!(!named.puts_together("/w/b/x.TXT", false), "in another directory");
+        let can = |path: &str, blind| Named::put_together(&[&named], path, blind);
+        assert!(can("/w/a/x.TXT", false) && can("/w/A/X.txt", true));
+        assert!(!can("/w/a/x.txt", false) && !can("/w/a/y.TXT", true));
+        assert!(!can("/w/b/x.TXT", false), "in another directory");
         for (text, climbs) in [
             ("fn main() { read(format!(\"../a/{x}.txt\")); }", true),
             ("fn main() { println!(\"cargo::rerun-if-changed={dir}/../a/{x}\"); }", true),
