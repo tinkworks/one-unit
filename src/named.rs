@@ -63,6 +63,7 @@ pub struct Named {
     /// The modules a `mod name;` declares, and the inline ones.
     mods: BTreeSet<String>,
     inline: BTreeSet<String>,
+    climbs: bool,
 }
 
 /// Where a file is, `/` between the parts: its directory and its package's.
@@ -385,6 +386,10 @@ impl Named {
             i += 1;
         }
 
+        let calls =
+            |name: &str| platforms::words(code, name).into_iter().any(|at| code.get(skip_space(code, at + name.len())) == Some(&b'('));
+        named.climbs = ["parent", "ancestors", "pop"].into_iter().any(calls);
+
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
         for &quote in text.quotes.iter().filter(|q| !read.contains(&q.0)) {
             let string = text.string(quote);
@@ -393,6 +398,8 @@ impl Named {
             } else if !string.contains('\n') && string.len() < 4096 {
                 // Also the path in `cargo::rerun-if-changed=../x`.
                 for path in [Some(&*string), string.rsplit_once('=').map(|(_, path)| path)].into_iter().flatten() {
+                    let ups = path.split(['/', '\\']).any(|part| part == "..");
+                    named.climbs |= ups && (path.contains('{') || walk(path).1.is_empty());
                     named.write(path, How::Text, From::Either);
                 }
             }
@@ -421,6 +428,11 @@ impl Named {
 
     fn write(&mut self, path: &str, how: How, from: From) {
         let (up, tail) = walk(path);
+        // Up again from below a directory: if that is a symlink, the disk goes up from where it leads.
+        let ups = path.split('/').skip_while(|part| matches!(*part, "" | "." | "..")).any(|part| part == "..");
+        if ups && how != How::Text {
+            self.built.push(Built { end: Some(path.to_owned()), elsewhere: from == From::Anywhere });
+        }
         if !tail.is_empty() || how == How::Module {
             self.written.push(Written { up, tail, absolute: path.starts_with('/') && from != From::Package, how, from });
         }
@@ -468,6 +480,11 @@ impl Named {
             }
         }
         found
+    }
+
+    /// Whether it can go up from a directory to a path that it puts together. A build script may then read any file.
+    pub fn climbs(&self) -> bool {
+        self.climbs
     }
 
     /// The files that this one, at `dir`, takes in as Rust, as far as they can be read: what an `include!` names, and if `mods`
@@ -626,6 +643,9 @@ mod tests {
         for (text, answer) in [
             ("const A: &str = include_str!(at!());", may(false)),
             ("const A: &str = include_str!(env!(\"X\"));", may(false)),
+            // `link` may lead to `a/src`.
+            ("const A: &str = include_str!(\"link/../x.txt\");", may(false)),
+            ("const A: &str = include_str!(\"link/../y.txt\");", None),
             ("const A: &str = include_str!(concat!(env!(\"X\"), \"/x.txt\"));", may(false)),
             ("const A: &str = include_str!(concat!(env!(\"X\"), \"/y.txt\"));", None),
             ("macro_rules! m { ($p:expr) => { include_str!($p) }; }", may(true)),
@@ -707,6 +727,17 @@ mod tests {
         ] {
             let found = Named::of(text).script_reads("/w/b", "/w/b", &targets);
             assert_eq!(found.get(&0).map(|r| r.exact), exact, "{text}");
+        }
+        for (text, climbs) in [
+            ("fn main() { read(format!(\"../a/{x}.txt\")); }", true),
+            ("fn main() { println!(\"cargo::rerun-if-changed={dir}/../a/{x}\"); }", true),
+            ("fn main() { read(dir.join(\"..\").join(x)); }", true),
+            ("fn main() { read(dir.parent().unwrap().join(x)); }", true),
+            ("fn main() { read(\"../a/in/x.txt\"); }", false),
+            ("fn main() { read(format!(\"{dir}/x.txt\")); }", false),
+            ("struct S { parent: u8 } // \"..\"", false),
+        ] {
+            assert_eq!(Named::of(text).climbs(), climbs, "{text}");
         }
         let takes = Named::of("mod a; mod i { mod b; } include!(\"c.inc\"); #[path = \"d.rs\"] mod e;").takes("/w/b", "build", true);
         for file in ["/w/b/a.rs", "/w/b/a/mod.rs", "/w/b/i/b.rs", "/w/b/build/a.rs", "/w/b/c.inc", "/w/b/d.rs"] {

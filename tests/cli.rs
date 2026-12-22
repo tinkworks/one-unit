@@ -1232,7 +1232,7 @@ fn affected_wont_pass_a_deleted_file_that_a_symlink_leads_to() {
 
 /// The ways a crate can take a file of another: the source of the crate `$me` that takes it from `$it`, and what its manifest
 /// adds. Every crate has a `data.txt`, `src/m.rs`, `src/sub/mod.rs`, `src/part.rs`, `src/part.inc` and `src/tool.rs`.
-const TAKES: [(&str, &str, &str); 19] = [
+const TAKES: &[(&str, &str, &str)] = &[
     ("nothing", "", ""),
     ("include_str", "pub const T: &str = include_str!(\"../../$it/data.txt\");\n", ""),
     ("include", "pub mod part {\n    include!(\"../../$it/src/part.rs\");\n}\n", ""),
@@ -1268,6 +1268,8 @@ const TAKES: [(&str, &str, &str); 19] = [
         "",
     ),
     ("build script", "", ""),
+    ("climbing build script", "", ""),
+    ("past a symlink", "pub const T: &str = include_str!(\"up/../../data.txt\");\n", ""),
 ];
 
 /// A workspace with a crate for each of [`TAKES`], each taking a file of one that `pick` chooses.
@@ -1293,7 +1295,8 @@ fn taking(name: &str, pick: &mut impl FnMut(usize) -> usize) -> (Ws, Vec<String>
         ws.write(&format!("{me}/src/lib.rs"), &format!("pub mod m;\npub mod sub;\n{}", fill(source)));
         // Read from where the module is found: a crate that takes `m.rs` with a symlink reads its own `data.txt`.
         ws.write(&format!("{me}/src/m.rs"), "pub const M: &str = include_str!(\"../data.txt\");\n");
-        ws.write(&format!("{me}/src/sub/mod.rs"), "pub mod deep;\n");
+        // Through a symlink to the directory, `..` goes up from where the directory is.
+        ws.write(&format!("{me}/src/sub/mod.rs"), "pub mod deep;\npub const S: &str = include_str!(\"../part.txt\");\n");
         ws.write(&format!("{me}/src/sub/deep.rs"), "pub fn deep() {}\n");
         ws.write(&format!("{me}/src/part.rs"), "pub const P: &str = include_str!(\"part.txt\");\n");
         ws.write(&format!("{me}/src/part.inc"), "pub const P: &str = include_str!(\"part.txt\");\n");
@@ -1304,6 +1307,15 @@ fn taking(name: &str, pick: &mut impl FnMut(usize) -> usize) -> (Ws, Vec<String>
         match me.as_str() {
             "t-symlink" => symlink(format!("../../{it}/src/m.rs"), ws.dir.join("t-symlink/src/linked.rs")).unwrap(),
             "t-symlink-to-a-directory" => symlink(format!("../../{it}/src/sub"), ws.dir.join(me).join("src/linked_dir")).unwrap(),
+            "t-past-a-symlink" => symlink(format!("../../{it}/src/sub"), ws.dir.join(me).join("src/up")).unwrap(),
+            "t-climbing-build-script" => {
+                let script = "fn main() {\n    let dir = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n    \
+                              let all = std::path::Path::new(&dir).parent().unwrap();\n    \
+                              let path = all.join(\"$it\").join(\"data\").with_extension(\"txt\");\n    \
+                              println!(\"cargo::rerun-if-changed={}\", path.display());\n    \
+                              assert!(!std::fs::read(path).unwrap().is_empty());\n}\n";
+                ws.write(&format!("{me}/build.rs"), &fill(script));
+            }
             "t-alias-of-another-file" => {
                 ws.write(
                     &format!("{me}/src/user.rs"),
@@ -1428,6 +1440,14 @@ fn affected_fails_when_a_changed_file_breaks_a_crate_that_takes_it() {
     ws.write("base/src/gen.rs", "pub fn z() -> u32 {\n    1\n}\n");
     fails("clippy base, lone, app");
 
+    // One that git ignores.
+    fs::remove_file(ws.dir.join("lone/src/linked.rs")).unwrap();
+    ws.write("lone/.gitignore", "linked.rs\n");
+    ws.commit("ignored");
+    std::os::unix::fs::symlink("../../base/src/gen.rs", ws.dir.join("lone/src/linked.rs")).unwrap();
+    ws.write("base/src/gen.rs", "pub fn z() -> u32 {\n    1\n}\n");
+    fails("clippy base, lone, app");
+
     // Its test fails, not its build.
     ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(include_str!(\"../../base/data.txt\"), \"data\\n\");\n}\n");
     ws.commit("test");
@@ -1444,11 +1464,143 @@ fn affected_fails_when_a_changed_file_breaks_a_crate_that_takes_it() {
     std::os::unix::fs::symlink("v2", ws.dir.join("base/now")).unwrap();
     fails("test base, lone");
 
-    // As does one that reads it when it runs.
+    // The macro of another crate puts the path together, where only rustc can tell. `base` has it, `app` uses it.
+    ws.write("lone/data.txt", "data\n");
+    ws.write("base/src/lib.rs", "#[macro_export]\nmacro_rules! text {\n    ($n:ident) => {\n        include_str!(concat!(\"../../lone/\", stringify!($n), \".txt\"))\n    };\n}\n");
+    ws.write("app/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(base::text!(data), \"data\\n\");\n}\n");
+    ws.commit("macro");
+    ws.write("lone/data.txt", "other\n");
+    fails("test app, lone");
+
+    // A test that reads it when it runs.
     ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(std::fs::read(\"../base/data.txt\").unwrap(), b\"data\\n\");\n}\n");
     ws.commit("runs");
     ws.write("base/data.txt", "other\n");
     fails("test base, lone");
+}
+
+/// A `..` past a symlink goes up from where that leads, and a build script can put its path together.
+#[cfg(unix)]
+#[test]
+fn affected_follows_a_path_up_from_a_symlinked_directory_and_from_a_build_script() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new("changed-up");
+    ws.write("base/data.txt", "data\n");
+    ws.write("base/src/d/mod.rs", "pub const T: &str = include_str!(\"../../data.txt\");\n");
+    symlink("../../base/src/d", ws.dir.join("lone/src/d")).unwrap();
+    let test = |path: &str| format!("#[test]\nfn same() {{\n    assert_eq!({path}, \"data\\n\");\n}}\n");
+    let fails = |step: &str| {
+        ws.write("base/data.txt", "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(last(&err).contains(step), "{err}");
+        ws.reset();
+    };
+    ws.write("lone/src/lib.rs", &format!("mod d;\n\npub const D: &str = d::T;\n\n{}", test("D")));
+    ws.commit("link");
+    fails("test base, lone");
+    ws.write("lone/src/lib.rs", &test("include_str!(\"d/../../data.txt\")"));
+    ws.commit("past it");
+    fails("test base, lone");
+
+    ws.write("lone/src/lib.rs", "");
+    for path in [
+        "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).parent().unwrap().join(\"base\").join(\"data\").with_extension(\"txt\")",
+        "std::path::PathBuf::from(format!(\"../base/{}.txt\", \"data\"))",
+        "std::path::Path::new(\"..\").join(\"base\").join(\"data\").with_extension(\"txt\")",
+    ] {
+        let script = format!(
+            "fn main() {{\n    let path = {path};\n    println!(\"cargo::rerun-if-changed={{}}\", path.display());\n    \
+             assert_eq!(std::fs::read(path).unwrap(), b\"data\\n\");\n}}\n"
+        );
+        ws.write("lone/build.rs", &script);
+        ws.commit(path);
+        fails("clippy base, app, lone");
+    }
+    // It is linted for a change that it may read, and its tests run only if it said to watch the file.
+    ws.write("base/README.md", "base\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).contains("clippy and test base; clippy app, lone"), "{err}");
+}
+
+/// Symlinks that lead to each other, or to a directory above themselves, as fixtures of a file system have them.
+#[cfg(unix)]
+#[test]
+fn affected_reads_many_symlinks_once_and_selects_nobody_for_one_that_leads_around() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let ws = Ws::new("links-around");
+    ws.write("base/data.txt", "data\n");
+    for i in 0..60 {
+        ws.write(&format!("lone/cases/{i}/a.txt"), "");
+        symlink("/", ws.dir.join(format!("lone/cases/{i}/cwd"))).unwrap();
+        symlink("../../..", ws.dir.join(format!("lone/cases/{i}/top"))).unwrap();
+    }
+    ws.commit("links");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).contains("clippy and test base; clippy app ("), "{err}");
+    ws.reset();
+
+    // One of them is on the way to a file.
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(include_str!(\"../cases/7/top/base/data.txt\"), \"data\\n\");\n}\n");
+    ws.commit("through one");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).contains("test base, lone"), "{err}");
+    ws.reset();
+
+    // Nobody can say what a file that can't be read names.
+    ws.write("lone/src/other.rs", "");
+    ws.commit("other");
+    let mode = |mode| fs::set_permissions(ws.dir.join("lone/src/other.rs"), fs::Permissions::from_mode(mode)).unwrap();
+    ws.write("base/data.txt", "other\n");
+    mode(0o000);
+    let readable = fs::read(ws.dir.join("lone/src/other.rs")).is_ok();
+    let (code, err) = ws.affected(&["main"]);
+    mode(0o644);
+    // Root reads everything.
+    if !readable {
+        assert_eq!(code, Some(125), "{err}");
+        assert!(last(&err).contains("can't read"), "{err}");
+    }
+    ws.reset();
+
+    // A license that each crate has a link to is no reason to test them all, but one that reads it is.
+    ws.write("base/LICENSE.md", "free\n");
+    symlink("../base/LICENSE.md", ws.dir.join("lone/LICENSE.md")).unwrap();
+    symlink("../base/LICENSE.md", ws.dir.join("app/LICENSE.md")).unwrap();
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(include_str!(\"../LICENSE.md\"), \"free\\n\");\n}\n");
+    ws.commit("license");
+    ws.write("base/LICENSE.md", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(last(&err).contains("test base, lone ("), "{err}");
+    ws.reset();
+
+    // Any other file counts, as a test may list the directory.
+    symlink("../base/data.txt", ws.dir.join("lone/data.txt")).unwrap();
+    ws.commit("data");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).contains("clippy and test base, lone; clippy app ("), "{err}");
+    ws.reset();
+
+    // Two in each directory, both to the next: twice as many paths each time.
+    for i in 0..16 {
+        ws.write(&format!("base/d{i}/a.txt"), "a\n");
+        for link in ["x", "y"].iter().filter(|_| i > 0) {
+            symlink(format!("../d{i}"), ws.dir.join(format!("base/d{}/{link}", i - 1))).unwrap();
+        }
+    }
+    ws.commit("doubled");
+    ws.write("base/d15/a.txt", "b\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("too many symlinks lead to"), "{err}");
 }
 
 /// Named, and not read in this build: no pass.

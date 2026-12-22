@@ -99,7 +99,7 @@ impl Prepush {
             return steps;
         }
         let Some(changed) = changed else {
-            say("the change can't be read against the path table, so every step runs");
+            say("no merge base, so every step runs");
             return steps;
         };
         if changed.is_empty() {
@@ -129,11 +129,7 @@ impl Prepush {
         let base = base.map_or_else(|| self.base.clone(), str::to_owned);
         let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end());
         let changed = if let Ok(merge_base) = repo::merge_base(&top, &base) {
-            let changed = relative(&top, &repo::changed_files(&top, &merge_base)?);
-            if changed.is_none() {
-                say("the path table can't have a path that isn't UTF-8: checking everything");
-            }
-            changed
+            Some(relative(&top, &repo::changed_files(&top, &merge_base)?))
         } else {
             say(&format!("no merge base with {base}: checking everything"));
             None
@@ -251,10 +247,9 @@ fn step(value: &serde_json::Value, i: usize, manifest: &str) -> anyhow::Result<S
     })
 }
 
-/// The changed files, from the git top level, as the path table wants them. None when one isn't UTF-8: no pattern there can be
-/// about it.
-fn relative(top: &Path, files: &[PathBuf]) -> Option<Vec<String>> {
-    files.iter().map(|file| file.strip_prefix(top).unwrap_or(file).to_str().map(str::to_owned)).collect()
+/// The changed files, from the git top level, as the path table wants them.
+fn relative(top: &Path, files: &[PathBuf]) -> Vec<String> {
+    files.iter().map(|file| file.strip_prefix(top).unwrap_or(file).to_string_lossy().into_owned()).collect()
 }
 
 /// What a step that can't tell said, to show in its place: its own lines, or the end of its output.
@@ -329,15 +324,6 @@ mod tests {
         ] {
             assert!(step(&bad, 0, manifest).is_err(), "{bad}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_path_that_isnt_utf8_is_no_path_for_the_table() {
-        use std::os::unix::ffi::OsStrExt;
-        let odd = Path::new("/w").join(std::ffi::OsStr::from_bytes(b"docs/odd\xff.md"));
-        assert_eq!(relative(Path::new("/w"), &["/w/a/x.rs".into()]), Some(vec!["a/x.rs".to_owned()]));
-        assert_eq!(relative(Path::new("/w"), &["/w/a/x.rs".into(), odd]), None);
     }
 
     #[test]

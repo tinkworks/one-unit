@@ -688,6 +688,18 @@ fn recheck(
     Ok(Some((Verdict::Passed, format!("clippy and test {}{with}", names(&shared)))))
 }
 
+/// `path` past its symlinks, if it is there.
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| repo::normal(path))
+}
+
+/// Whether the build script of the package in `dir` told cargo to watch one of `files`, in what it `printed`.
+fn watches<'a>(dir: &Path, printed: &[PathBuf; 2], files: impl IntoIterator<Item = &'a Path>) -> bool {
+    let text = printed.iter().find_map(|f| std::fs::read(f).ok()).unwrap_or_default();
+    let watched: Vec<PathBuf> = depinfo::watched(&String::from_utf8_lossy(&text)).map(|path| real(&dir.join(path))).collect();
+    files.into_iter().map(real).any(|file| watched.iter().any(|w| file.starts_with(w)))
+}
+
 /// The change since a base, and what it touches.
 struct Change {
     top: PathBuf,
@@ -706,34 +718,41 @@ impl Change {
     /// In the graph with all features if `all_features`, for this platform and `platforms`.
     fn since(base: &str, ignore: &[String], all_features: bool, platforms: &[String]) -> anyhow::Result<Self> {
         let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
-        // First: resolving can rewrite `Cargo.lock`, which is then a change.
-        let workspace = repo::workspace(&top, all_features, platforms)?;
+        // Git walks the whole checkout for the ignored files, so that goes on beside the rest.
+        let (workspace, merge_base, files, listed) = std::thread::scope(|scope| {
+            let listing = scope.spawn(|| anyhow::Ok((repo::tracked(&top)?, repo::ignored(&top)?)));
+            // First: resolving can rewrite `Cargo.lock`, which is then a change.
+            let workspace = repo::workspace(&top, all_features, platforms)?;
+            let merge_base = repo::merge_base(&top, base)?;
+            let files = repo::changed_files(&top, &merge_base)?;
+            let (tracked, ignored) = listing.join().map_err(|_| anyhow::anyhow!("listing the files panicked"))??;
+            let listed = repo::Listed::new(&top, tracked, &files, ignored);
+            anyhow::Ok((workspace, merge_base, files, listed))
+        })?;
         let (root, nodes) = (&workspace.root, &workspace.nodes);
-        let merge_base = repo::merge_base(&top, base)?;
-        let files = repo::changed_files(&top, &merge_base)?;
         anyhow::ensure!(!files.is_empty(), "can't tell, nothing changed since the merge base of {base}");
         let lists = repo::lists(&top, &merge_base, &workspace, &files, ignore)?;
         let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
         let mut plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
         let kept: Vec<&Path> = files.iter().map(PathBuf::as_path).filter(|f| !lists.ignore.iter().any(|i| f.starts_with(i))).collect();
-        let mut gone = repo::gone_but_named(&top, &kept, &files)?;
+        let mut gone = repo::gone_but_named(&top, &kept, &files, &listed)?;
         plan.add_namers(nodes, &gone.by);
 
-        let sources = Sources::read(&top, &workspace, &kept, &lists.ignore)?;
+        let sources = Sources::read(&top, &workspace, listed, &kept, &lists.ignore)?;
         let (there, deleted): (Vec<&Path>, Vec<&Path>) = kept.iter().partition(|f| f.symlink_metadata().is_ok());
-        let mut readers = sources.readers(&there);
+        let mut readers = sources.readers(&there)?;
         readers.links.retain(|f| !lists.ignore.iter().any(|i| f.starts_with(i)));
         plan.add_readers(nodes, &readers);
         // Who only may name a deleted file is built, and tells by failing. A build script reads it when it runs.
-        let namers = sources.readers(&deleted);
+        let namers = sources.readers(&deleted)?;
         plan.add_builds(nodes, &namers.sure.keys().chain(&namers.may).copied().collect());
         gone.named.extend(namers.compiles.into_iter().chain(namers.scripts).map(|(_, file)| file));
         drop(sources);
         Ok(Self { top, workspace, merge_base, files, lists, plan, gone, readers })
     }
 
-    /// The members among the `linted` that read a changed file and that the plan doesn't test: rustc says so, whatever made
-    /// up the path. With the changed files that they read.
+    /// The linted members that read a changed file and that the plan doesn't test: rustc says so, or their build script does,
+    /// whatever made up the path.
     fn found_out(&self, built: &Built) -> BTreeSet<Krate> {
         let root = &self.workspace.root;
         let files: BTreeSet<&PathBuf> = self.files.iter().filter(|f| !self.lists.ignore.iter().any(|i| f.starts_with(i))).collect();
@@ -745,6 +764,13 @@ impl Change {
             let Some(krate) = member(&artifact.package).filter(|k| !self.plan.changed.contains(k) && !found.contains(k)) else { continue };
             if repo::reads(root, artifact).into_iter().any(|f| *known.entry(f).or_insert_with_key(|f| is_changed(f.clone()))) {
                 found.insert(krate);
+            }
+        }
+        for (id, printed) in &built.scripts {
+            let node = self.workspace.nodes.iter().find(|n| n.member && n.krate.id == *id && !self.plan.changed.contains(&n.krate));
+            let Some((dir, krate)) = node.and_then(|n| Some((n.dir.as_deref()?, &n.krate))) else { continue };
+            if watches(dir, printed, files.iter().map(|f| f.as_path())) {
+                found.insert(krate.clone());
             }
         }
         found
@@ -787,7 +813,6 @@ impl Change {
     fn unseen(&self, built: &Built, hint: &str) -> Vec<String> {
         let nodes = &self.workspace.nodes;
         let mut reasons = Vec::new();
-        let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.to_owned());
         let foreign = |node: usize, file: &Path| nodes[node].member && affected::owner(nodes, file) != Some(node);
         let mut compiled: BTreeMap<usize, BTreeSet<PathBuf>> = BTreeMap::new();
         for (node, file) in self.readers.compiles.iter().filter(|(node, file)| foreign(*node, file)) {
@@ -806,11 +831,7 @@ impl Change {
         for (node, file) in self.readers.scripts.iter().filter(|(node, file)| foreign(*node, file)) {
             let Some(dir) = &nodes[*node].dir else { continue };
             let mut printed = built.scripts.iter().filter(|(id, _)| *id == nodes[*node].krate.id).peekable();
-            let watches = |(_, at): &(String, [PathBuf; 2])| {
-                let text = at.iter().find_map(|f| std::fs::read(f).ok()).unwrap_or_default();
-                depinfo::watched(&String::from_utf8_lossy(&text)).any(|path| real(file).starts_with(real(&dir.join(path))))
-            };
-            if printed.peek().is_none() || !printed.all(watches) {
+            if printed.peek().is_none() || !printed.all(|(_, at)| watches(dir, at, [&**file])) {
                 let name = &nodes[*node].krate.name;
                 let why = "names it without `cargo::rerun-if-changed`, so cargo may not have run it again";
                 reasons.push(format!("{} changed and the build script of {name} {why}", self.shown(&[file])));

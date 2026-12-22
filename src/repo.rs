@@ -526,7 +526,7 @@ pub(crate) struct Gone {
 /// On a disk that ignores case, names are compared in lower case, and a UTF-8 name that isn't ASCII may be named by any.
 /// Git finds the files that hold a name, so each is read once and only those are. A file it can't read may name any.
 /// `changed` is the whole change, for the manifests it deleted.
-pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -> anyhow::Result<Gone> {
+pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf], listed: &Listed) -> anyhow::Result<Gone> {
     let gone: Vec<&Path> = files.iter().copied().filter(|f| matches!(f.try_exists(), Ok(false))).collect();
     let mut found = Gone::default();
     if gone.is_empty() {
@@ -538,7 +538,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
     let is_crate = |d: &Path| d.join("Cargo.toml").is_file() || deleted_manifests.contains(d);
     let crate_of = |f: &Path| f.ancestors().skip(1).take_while(|d| d.starts_with(top)).find(|d| is_crate(d)).map(Path::to_owned);
 
-    let ignored = ignored(top)?;
+    let Listed { links, ignored, .. } = listed;
     // Any include, whatever follows it on its line or the next: `Names::of` reads its tokens, so a path or a macro's `$name`
     // on another line of the call still counts. Any `path =`, for a `#[path]` to a directory.
     let mut patterns: BTreeSet<String> =
@@ -601,8 +601,7 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
         read.extend(names(f, &none).map(|n| (f.clone(), n)));
     }
     let home = |f: &Path| crate_of(f).unwrap_or_else(|| top.to_owned());
-    read_by_alias(&ignored, case, home, names, &mut read, &mut anywhere)?;
-    let links = symlinks(top)?;
+    read_by_alias(ignored, case, home, names, &mut read, &mut anywhere)?;
 
     for g in gone {
         // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
@@ -628,6 +627,44 @@ pub(crate) fn gone_but_named(top: &Path, files: &[&Path], changed: &[PathBuf]) -
         }
     }
     Ok(found)
+}
+
+/// Files that can say who reads another one.
+pub(crate) struct Listed {
+    /// The Rust files that git knows and the untracked ones.
+    pub(crate) rust: BTreeSet<PathBuf>,
+    /// The symlinks, tracked, untracked or ignored with a name in `.rs`, with the path each leads to (lower case where the disk
+    /// ignores case).
+    pub(crate) links: Vec<(PathBuf, PathBuf)>,
+    /// The Rust files that git ignores.
+    pub(crate) ignored: Vec<PathBuf>,
+}
+
+impl Listed {
+    /// `tracked` is what [`tracked`] says, and each untracked file is in `changed`.
+    pub(crate) fn new(top: &Path, tracked: Vec<(PathBuf, bool)>, changed: &[PathBuf], ignored: Vec<PathBuf>) -> Listed {
+        let mut all: BTreeMap<PathBuf, bool> = changed.iter().map(|f| (f.clone(), f.is_symlink())).collect();
+        all.extend(tracked);
+        let links = all.iter().filter(|(_, link)| **link).map(|(file, _)| file);
+        let links = symlinks(top, links.chain(ignored.iter().filter(|f| f.is_symlink())));
+        let rust = all.into_keys().filter(|f| f.extension().is_some_and(|e| e == "rs")).collect();
+        Listed { rust, links, ignored }
+    }
+}
+
+/// The Rust files and the symlinks that git tracks below `top`, each with whether it is one.
+pub(crate) fn tracked(top: &Path) -> anyhow::Result<Vec<(PathBuf, bool)>> {
+    let staged = git_bytes(top, &["ls-files", "-z", "--stage"])?;
+    let mut files = Vec::new();
+    // `<mode> <object> <stage>\t<path>`: 120000 is a symlink.
+    for entry in staged.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|b| *b == b'\t').context("can't read what `git ls-files --stage` says")?;
+        let (link, name) = (entry.starts_with(b"120000 "), &entry[tab + 1..]);
+        if link || name.ends_with(b".rs") {
+            files.push((top.join(path(name)?), link));
+        }
+    }
+    Ok(files)
 }
 
 /// The Rust files below `top` that git ignores.
@@ -690,28 +727,18 @@ pub(crate) fn case_blind(top: &Path) -> bool {
     git.exists() && top.join(".GIT").exists()
 }
 
-/// The symlinks below `top`, tracked and untracked, with the path each leads to (lower case where the disk ignores case).
-pub(crate) fn symlinks(top: &Path) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-    let mut links = Vec::new();
-    // `<mode> <object> <stage>\t<path>`: 120000 is a symlink.
-    let staged = git_bytes(top, &["ls-files", "-z", "--stage"])?;
-    for entry in staged.split(|b| *b == 0).filter(|e| e.starts_with(b"120000 ")) {
-        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-            links.push(top.join(path(&entry[tab + 1..])?));
-        }
-    }
-    let untracked = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--exclude-standard"])?)?;
-    links.extend(untracked.into_iter().map(|f| top.join(f)).filter(|f| f.is_symlink()));
+/// Where each of `links` leads, for those that still are links.
+fn symlinks<'a>(top: &Path, links: impl Iterator<Item = &'a PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let blind = case_blind(top);
     let mut found = Vec::new();
     for link in links {
-        let (Ok(to), Some(parent)) = (fs::read_link(&link), link.parent()) else { continue };
+        let (Ok(to), Some(parent)) = (fs::read_link(link), link.parent()) else { continue };
         let Ok(parent) = parent.canonicalize() else { continue };
         let at = normal(&parent.join(to));
         let at = if blind { PathBuf::from(at.to_string_lossy().to_lowercase()) } else { at };
-        found.push((link, at));
+        found.push((link.clone(), at));
     }
-    Ok(found)
+    found
 }
 
 /// `path` without its `.`s and `..`s, whatever is a symlink on its way.
@@ -725,12 +752,6 @@ pub(crate) fn normal(path: &Path) -> PathBuf {
         }
     }
     at
-}
-
-/// The Rust files below `top`, tracked and untracked.
-pub(crate) fn rust_files(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", "*.rs"])?)?;
-    Ok(listed.into_iter().map(|f| top.join(f)).collect())
 }
 
 /// The module a Rust file is: its stem, or for a `mod.rs` its directory's name.
@@ -851,10 +872,10 @@ impl Before {
         for path in &put_back {
             let Some(content) = was(path, "blob") else { continue };
             // A directory lists each entry as `<mode> <name>\0<id>`, and this is the mode of a link.
-            let entry = [b"120000 ", path.file_name().unwrap_or_default().as_encoded_bytes(), b"\0"].concat();
-            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, &entry));
+            let entry = format!("120000 {}\0", path.file_name().unwrap_or_default().display());
+            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, entry.as_bytes()));
             if is_link {
-                link(&self::path(content)?, &before.at(path))?;
+                link(Path::new(str::from_utf8(content)?), &before.at(path))?;
             } else {
                 File::create_new(before.at(path))?.write_all(content)?;
             }
@@ -914,11 +935,9 @@ fn link(_: &Path, _: &Path) -> std::io::Result<()> {
 /// What each path is at this commit, `blob` or `tree`, with the content. Those it doesn't have are left out. `names` is a
 /// file to ask git with.
 fn objects<'a>(top: &Path, commit: &str, paths: BTreeSet<&'a Path>, names: &Path) -> anyhow::Result<BTreeMap<&'a Path, (String, Vec<u8>)>> {
-    // As bytes: a name needn't be UTF-8.
-    let ask = paths.iter().map(|f| [commit.as_bytes(), b":", f.strip_prefix(top).unwrap_or(f).as_os_str().as_encoded_bytes()].concat());
-    let ask: Vec<Vec<u8>> = ask.collect();
-    anyhow::ensure!(!ask.iter().any(|name| name.contains(&b'\n')), "a file's name has a line end in it");
-    fs::write(names, ask.join(&b'\n'))?;
+    let ask: Vec<_> = paths.iter().map(|f| format!("{commit}:{}", f.strip_prefix(top).unwrap_or(f).display())).collect();
+    anyhow::ensure!(!ask.iter().any(|name| name.contains('\n')), "a file's name has a line end in it");
+    fs::write(names, ask.join("\n"))?;
     let out =
         Command::new("git").arg("-C").arg(top).args(["cat-file", "--batch"]).stdin(File::open(names)?).output().context("start git")?;
     anyhow::ensure!(out.status.success(), "`git cat-file` said: {}", String::from_utf8_lossy(&out.stderr).trim());

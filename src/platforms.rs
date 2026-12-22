@@ -1040,7 +1040,7 @@ fn mod_lines(text: &str) -> Vec<Mod> {
 }
 
 /// Whether `b` is part of an identifier. One can have letters that aren't ASCII, whose every byte is 0x80 or more.
-pub(crate) fn is_ident(b: u8) -> bool {
+fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
