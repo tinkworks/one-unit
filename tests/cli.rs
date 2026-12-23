@@ -2015,6 +2015,15 @@ fn affected_cant_tell_when_a_deleted_file_is_named_by_what_another_file_or_macro
                 ],
             ),
             (
+                "a private name of either crate that has the file",
+                other,
+                &[
+                    ("lone/src/lib.rs", &alias),
+                    ("app/src/lib.rs", "#[allow(unused_imports)]\nuse std::include_bytes as raw;\n\n#[cfg(any())]\nmod shared;\n"),
+                    ("app/src/shared.rs", "pub const T: &[u8] = super::raw!(\"../../base/data.txt\");\n"),
+                ],
+            ),
+            (
                 "a `mod` in a file that isn't `.rs`",
                 "lone/src/gone.rs",
                 &[("lone/src/lib.rs", "include!(\"part.inc\");\n"), ("lone/src/part.inc", &behind_x(&["mod gone;"]))],
@@ -2068,6 +2077,28 @@ fn affected_cant_tell_when_a_deleted_file_is_named_by_a_build_script_or_a_target
                 ],
             ),
             (
+                "a character",
+                "lone/k.txt",
+                &[("lone/build.rs", &script("for n in ['j', 'k'] { std::fs::read(format!(\"{n}.txt\")).unwrap(); }"))],
+            ),
+            (
+                "another extension",
+                own,
+                &[("lone/build.rs", &script("std::fs::read(\"data.proto\".replace(\".proto\", \".txt\")).unwrap();"))],
+            ),
+            ("a `concat!`", own, &[("lone/build.rs", &script("std::fs::read(concat!(\"da\", \"ta\", \".txt\")).unwrap();"))]),
+            ("a slice of pieces", own, &[("lone/build.rs", &script("std::fs::read([\"da\", \"ta.txt\"].concat()).unwrap();"))]),
+            (
+                "pieces, from above",
+                other,
+                &[("lone/build.rs", &script("std::fs::read([\"../base/da\", \"ta\", \".txt\"].concat()).unwrap();"))],
+            ),
+            (
+                "a Rust file with a format",
+                "lone/src/gone.rs",
+                &[("lone/build.rs", &script("for n in [\"lib\", \"gone\"] { std::fs::read(format!(\"src/{n}.rs\")).unwrap(); }"))],
+            ),
+            (
                 "a copy in `OUT_DIR` from a listed directory",
                 "lone/pages/a.txt",
                 &[
@@ -2099,6 +2130,23 @@ fn affected_cant_tell_when_a_deleted_file_is_named_by_a_build_script_or_a_target
     );
 }
 
+/// Cargo says nothing of a package that it didn't load, so its script is found by its manifest.
+#[test]
+fn affected_cant_tell_when_the_build_script_of_a_package_cargo_didnt_load_names_a_deleted_file() {
+    let ws = Ws::new("deleted-unloaded-script");
+    ws.write("base/data.txt", "data\n");
+    ws.write("base/fuzz/Cargo.toml", "[package]\nname = \"fuzz\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n");
+    ws.write("base/fuzz/src/lib.rs", "pub const T: &str = include_str!(\"x.txt\");\n");
+    ws.write("base/fuzz/src/x.txt", "");
+    ws.write("base/fuzz/build.rs", "mod help;\n\nfn main() {\n    help::run();\n}\n");
+    ws.write("base/fuzz/help.rs", "pub fn run() {\n    std::fs::read(\"../data.txt\").unwrap();\n}\n");
+    ws.commit("fuzz");
+    fs::remove_file(ws.dir.join("base/data.txt")).unwrap();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("base/data.txt is gone"), "{err}");
+}
+
 /// Cargo doesn't know that the script reads the file, so it may not have run it again.
 #[test]
 fn affected_cant_tell_when_a_build_script_puts_the_name_of_a_changed_file_together_and_doesnt_watch_it() {
@@ -2106,7 +2154,12 @@ fn affected_cant_tell_when_a_build_script_puts_the_name_of_a_changed_file_togeth
     ws.write("base/data.txt", "data\n");
     ws.write("base/notes.txt", "notes\n");
     let check = "assert_eq!(std::fs::read(&path).unwrap(), b\"data\\n\");";
-    for path in ["std::path::Path::new(\"../base/data\").with_extension(\"txt\")", "format!(\"../base/{}.txt\", \"data\")"] {
+    for path in [
+        "std::path::Path::new(\"../base/data\").with_extension(\"txt\")",
+        "format!(\"../base/{}.txt\", \"data\")",
+        "format!(\"../base/{}at{}.txt\", 'd', 'a')",
+        "\"../base/data.proto\".replace(\".proto\", \".txt\")",
+    ] {
         ws.write(
             "lone/build.rs",
             &format!("fn main() {{\n    println!(\"cargo::rerun-if-changed=build.rs\");\n    let path = {path};\n    {check}\n}}\n"),

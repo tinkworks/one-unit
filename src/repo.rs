@@ -535,8 +535,7 @@ pub(crate) struct Gone {
 /// - A `mod` of its module, for a Rust file, in its own crate: the nearest directory above with a `Cargo.toml`, or one
 ///   the change deleted, without the crates below it.
 /// - The build script of its crate, with its modules, when a string there is code that names files (`mod `, `#[path`,
-///   `include!`): it can write a `mod` that an `include!` reads. For a file that isn't Rust, also when its strings can be put
-///   together to the file's name.
+///   `include!`): it can write a `mod` that an `include!` reads. Also when its strings can be put together to the file's name.
 /// - A target of a loaded package that has it for its root file, or a string in a `Cargo.toml` that leads to it.
 /// - A symlink that leads to it or to a directory above it.
 ///
@@ -643,12 +642,11 @@ pub(crate) fn gone_but_named(
             let by_mod = |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.mod_of(&module)));
             by.extend(own.get(dir.as_path()).into_iter().flatten().filter(by_mod));
         }
-        let is_rust = g.extension().is_some_and(|e| e == "rs");
         let name = path.rsplit('/').next().unwrap_or(&path);
         // Of its own crate. The readers have the script of another one.
         if let Some(files) = dir.as_ref().and_then(|dir| scripts.get(dir)) {
             let all: Vec<&platforms::Names> = files.iter().filter_map(|f| read.get(f)?.as_ref()).collect();
-            let pieces = !is_rust && platforms::Names::put_together(&all, name);
+            let pieces = platforms::Names::put_together(&all, name);
             let may = |n: &platforms::Names| n.writes_code() || pieces;
             by.extend(files.iter().filter(|f| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(may))));
         }

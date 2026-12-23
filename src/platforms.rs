@@ -628,6 +628,8 @@ pub struct Names {
     reads: bool,
     /// A macro is handed the name of an include, which it can call with a string in its own body ([`Names::hands`]).
     hands: bool,
+    /// Its character literals.
+    chars: BTreeSet<String>,
     /// The strings in the bodies of its `macro_rules!`.
     bodies: Vec<String>,
     /// The names a private `use` here gives an include. The other files of its crate can call it by them too.
@@ -645,7 +647,7 @@ impl Names {
     pub fn of_crate(text: &str, aliases: &BTreeSet<String>) -> Names {
         let text = Text::read(text);
         let (code, quotes) = (&text.code[..], &text.quotes[..]);
-        let mut names = Names::default();
+        let mut names = Names { chars: text.chars(), ..Names::default() };
         let mut i = 0;
         while let Some(found) = find(code, i, b"mod") {
             i = found + 3;
@@ -698,14 +700,13 @@ impl Names {
             }
         }
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
-        let rules: Vec<&Tokens> = tokens.iter().filter(|t| t.rules).collect();
         for &quote in quotes {
             let string = text.string(quote);
             names.writes_code |= WRITTEN.iter().any(|w| string.contains(w));
             if attributes.contains(&quote.0) {
                 names.dirs.push(string.clone());
             }
-            if rules.iter().any(|t| t.open < quote.0 && quote.0 < t.shut) {
+            if tokens.around(quote.0).any(|t| t.rules) {
                 names.bodies.push(string.clone());
             }
             names.strings.push((string, false));
@@ -769,11 +770,13 @@ impl Names {
         self.bodies.iter().any(|s| leads(s, &parts))
     }
 
-    /// Whether a build script, given as its files, can put the name of the file `name` together from its strings: the text of a
-    /// `format!` with others, or with numbers, for the variables (`format!("{table}.csv")`), or a stem and an extension
-    /// (`join("table").with_extension("csv")`).
+    /// Whether a build script, given as its files, can put the name of the file `name` together from its strings and character
+    /// literals, one after the other: the text of a `format!` with others, or with numbers, for the variables
+    /// (`format!("{table}.csv")`), a `concat!` or a `+`, or a stem and an extension (`join("table").with_extension("csv")`),
+    /// also of a string with another extension.
     pub fn put_together(script: &[&Names], name: &str) -> bool {
-        put_together(&script.iter().flat_map(|n| &n.strings).map(|(s, _)| last(s)).collect(), name)
+        let strings = script.iter().flat_map(|n| &n.strings).map(|(s, _)| last(s));
+        put_together(strings.chain(script.iter().flat_map(|n| &n.chars).map(String::as_str)), name)
     }
 
     /// The names a private `use` in this file gives an include.
@@ -785,20 +788,20 @@ impl Names {
     /// exported under another name can be called from any file with any path. One among a macro's tokens can be called
     /// with any string here, whatever is next to it: how the macro takes its tokens apart isn't read. Not so a whole call
     /// written in the body of a `macro_rules!` ([`written_call`]).
-    fn includes(&mut self, code: &[u8], tokens: &[Tokens], aliases: &BTreeSet<String>) -> Vec<String> {
+    fn includes(&mut self, code: &[u8], tokens: &MacroTokens, aliases: &BTreeSet<String>) -> Vec<String> {
         let own = ["include", "include_str", "include_bytes"];
         let mut includes: Vec<String> = own.map(str::to_owned).into();
         includes.extend(aliases.iter().filter(|a| !own.contains(&a.as_str())).cloned());
+        let uses = Uses::of(code);
         let mut i = 0;
         while let Some(name) = includes.get(i).cloned() {
             for found in words(code, &name) {
-                let inside =
-                    tokens.iter().any(|t| t.open < found && found < t.shut && !(t.rules && written_call(code, t.open, found, name.len())));
+                let inside = tokens.around(found).any(|t| !(t.rules && written_call(code, t.open, found, name.len())));
                 self.reads |= inside;
                 let bang = skip_space(code, found + name.len());
                 let is_call = code.get(bang) == Some(&b'!') && matches!(code.get(skip_space(code, bang + 1)), Some(b'(' | b'[' | b'{'));
                 self.hands |= inside && !is_call;
-                let Some(public) = use_of(code, found) else { continue };
+                let Some(public) = uses.public(code, found) else { continue };
                 let after = skip_space(code, found + name.len());
                 if ident(code, after) == "as" {
                     let (alias, _) = mod_name(code, skip_space(code, after + 2));
@@ -1122,27 +1125,43 @@ pub(crate) fn last(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// Whether `name` can be put together from these strings ([`Names::put_together`]), each the [`last`] part of one.
-pub(crate) fn put_together(strings: &BTreeSet<&str>, name: &str) -> bool {
+/// Whether `name` is some of `strings` one after the other ([`Names::put_together`]), each the [`last`] part of one. A run of
+/// digits can be a number, and a string is also what is around each `{...}` in it. The name as one whole string is none of
+/// this, unless a `format!` can have it for its only variable.
+pub(crate) fn put_together<'a>(strings: impl Iterator<Item = &'a str>, name: &str) -> bool {
     let split = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty());
-    split.is_some_and(|(stem, end)| strings.contains(stem) && (strings.contains(end) || strings.contains(format!(".{end}").as_str())))
-        || strings.iter().any(|format| formats(format, name, strings))
-}
-
-/// Whether the text of a `format!` makes `name` with one of `values`, or a number, for each `{...}` in it.
-fn formats(format: &str, name: &str, values: &BTreeSet<&str>) -> bool {
-    let mut rest = format;
-    // Up to where in `name` the text so far can reach.
-    let mut ends = BTreeSet::from([0]);
-    while let Some((text, variable)) = rest.split_once('{') {
-        let Some((_, after)) = variable.split_once('}') else { return false };
-        let starts = ends.iter().filter(|&&at| name[at..].starts_with(text)).map(|at| at + text.len());
-        let is_value = |v: &str| values.contains(v) || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
-        let reach = |at: usize| (at + 1..=name.len()).filter(move |&end| name.is_char_boundary(end) && is_value(&name[at..end]));
-        ends = starts.flat_map(reach).collect();
-        rest = after;
+    let is_rust = split.is_some_and(|(_, end)| end == "rs");
+    let mut pieces = BTreeSet::new();
+    let (mut whole, mut varies) = (false, false);
+    for string in strings {
+        // With another extension: `with_extension`, or a `replace`.
+        if let Some((stem, end)) = string.rsplit_once('.')
+            && split.is_some_and(|(_, own)| own != end)
+        {
+            pieces.extend(Some(stem).filter(|s| name.contains(s)));
+        }
+        let mut rest = string;
+        while let Some((text, after)) = rest.split_once('{').and_then(|(text, v)| Some((text, v.split_once('}')?.1))) {
+            pieces.extend(Some(text).filter(|t| name.contains(t)));
+            varies = true;
+            rest = after;
+        }
+        // Many files have the name of a Rust file (`mod.rs`), so for one the string has to lead to it.
+        whole |= rest.is_empty() && string.starts_with('{') && !is_rust;
+        pieces.extend(Some(rest).filter(|t| name.contains(t)));
     }
-    rest.len() < format.len() && ends.iter().any(|&at| name[at..] == *rest)
+    pieces.remove("");
+    let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let numbers = varies || !is_number(name);
+    // Up to where in `name` the pieces so far can reach.
+    let mut reach = BTreeSet::from([0]);
+    for at in 0..name.len() {
+        if reach.contains(&at) {
+            let ends = (at + 1..=name.len()).filter(|&end| name.is_char_boundary(end) && (whole || end - at < name.len()));
+            reach.extend(ends.filter(|&end| pieces.contains(&name[at..end]) || (numbers && is_number(&name[at..end]))));
+        }
+    }
+    reach.contains(&name.len()) || split.is_some_and(|(stem, end)| reach.contains(&stem.len()) && pieces.contains(end))
 }
 
 /// Where `word` is in `code`, as a whole identifier.
@@ -1158,11 +1177,25 @@ pub(crate) fn words(code: &[u8], word: &str) -> Vec<usize> {
     found
 }
 
-/// Whether `at` is in a `use` declaration, and if so whether it is `pub` (in any form).
-pub(crate) fn use_of(code: &[u8], at: usize) -> Option<bool> {
-    // The nearest `use` before it whose `;` is after it. `use<T>` is a bound (`impl X + use<T>`).
-    let declares = |u: usize| u < at && code.get(skip_space(code, u + 3)) != Some(&b'<');
-    let start = words(code, "use").into_iter().rfind(|&u| declares(u))?;
+/// Where each `use` declaration of a file starts. `use<T>` is a bound (`impl X + use<T>`).
+pub(crate) struct Uses(Vec<usize>);
+
+impl Uses {
+    pub(crate) fn of(code: &[u8]) -> Uses {
+        let declares = |u: &usize| code.get(skip_space(code, u + 3)) != Some(&b'<');
+        Uses(words(code, "use").into_iter().filter(declares).collect())
+    }
+
+    /// Whether `at` is in one, and if so whether it is `pub` (in any form).
+    pub(crate) fn public(&self, code: &[u8], at: usize) -> Option<bool> {
+        // The nearest one before it, if its `;` is after it.
+        let start = self.0[..self.0.partition_point(|&u| u < at)].last().copied()?;
+        use_of(code, start, at)
+    }
+}
+
+/// Whether `at` is in the `use` declaration at `start`, and if so whether that is `pub`.
+fn use_of(code: &[u8], start: usize, at: usize) -> Option<bool> {
     let mut depth = 0usize;
     for &b in &code[start..at] {
         match b {
@@ -1187,6 +1220,19 @@ pub(crate) struct Tokens {
     pub(crate) shut: usize,
     /// The body of a `macro_rules!`.
     pub(crate) rules: bool,
+    /// The nearest one that it is inside of.
+    parent: Option<usize>,
+}
+
+/// All of a file, by where each opens.
+pub(crate) struct MacroTokens(Vec<Tokens>);
+
+impl MacroTokens {
+    /// Those that `at` is inside of.
+    pub(crate) fn around(&self, at: usize) -> impl Iterator<Item = &Tokens> {
+        let last = self.0.partition_point(|t| t.open < at).checked_sub(1);
+        std::iter::successors(last, |&i| self.0[i].parent).map(|i| &self.0[i]).filter(move |t| at < t.shut)
+    }
 }
 
 /// Whether the include at `at`, `len` long, is a whole call (`include_str!(...)`) that the `macro_rules!` whose body opens
@@ -1245,8 +1291,8 @@ fn written_call(code: &[u8], body: usize, at: usize, len: usize) -> bool {
 /// Where a macro gets tokens in `code`, each between its brackets: what a `!` and a bracket start, whatever is before
 /// them (`name!(...)`, `$($name)::+!(...)`), the body of a `macro_rules!`, and an attribute (`#[name(...)]`) but
 /// `#[doc = ...]`, which only rustc reads.
-pub(crate) fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
-    let mut tokens = Vec::new();
+pub(crate) fn macro_tokens(code: &[u8]) -> MacroTokens {
+    let mut tokens: Vec<Tokens> = Vec::new();
     for (mark, &b) in code.iter().enumerate() {
         if b != b'!' && b != b'#' {
             continue;
@@ -1280,9 +1326,14 @@ pub(crate) fn macro_tokens(code: &[u8]) -> Vec<Tokens> {
             Some(b'{') => b'}',
             _ => continue,
         };
-        tokens.push(Tokens { open: at, shut: close(code, at, code[at], shut), rules });
+        // One that ends before here has nothing more inside.
+        let mut parent = tokens.len().checked_sub(1);
+        while let Some(i) = parent.filter(|&i| tokens[i].shut <= at) {
+            parent = tokens[i].parent;
+        }
+        tokens.push(Tokens { open: at, shut: close(code, at, code[at], shut), rules, parent });
     }
-    tokens
+    MacroTokens(tokens)
 }
 
 /// Where the string of each `path = "..."` in an attribute starts: its opening quote in `code`.
@@ -1917,7 +1968,7 @@ version = "0.1.0"
     fn a_long_run_of_blanks_takes_one_pass() {
         let mut code = vec![b' '; 20_000_000];
         code.extend_from_slice(b"call!(x)");
-        assert_eq!(macro_tokens(&code).len(), 1);
+        assert_eq!(macro_tokens(&code).0.len(), 1);
     }
 
     /// An include's name put anywhere among random tokens that a macro gets is counted, and without it they are not.
@@ -2098,6 +2149,31 @@ version = "0.1.0"
     }
 
     #[test]
+    fn the_macros_around_a_place_are_those_whose_brackets_hold_it() {
+        let parts = ["m!(", "m![", "macro_rules! r {", "#[m(", "(", ")", "]", "}", " x ", "#[doc(", "!"];
+        let mut random = 7u64;
+        let mut deepest = 0;
+        for _ in 0..3000 {
+            let mut code = String::new();
+            for _ in 0..14 {
+                random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                code += parts[(random >> 33) as usize % parts.len()];
+            }
+            let tokens = macro_tokens(code.as_bytes());
+            for at in 0..=code.len() {
+                let mut around: Vec<usize> = tokens.around(at).map(|t| t.open).collect();
+                around.reverse();
+                let all: Vec<usize> = tokens.0.iter().filter(|t| t.open < at && at < t.shut).map(|t| t.open).collect();
+                assert_eq!(around, all, "{at} in {code}");
+                deepest = deepest.max(all.len());
+            }
+        }
+        assert!(deepest > 3, "{deepest}");
+        // One that ended is on nobody's way, or a file of many calls would take the square of their number.
+        assert!(macro_tokens(b"a!() b![] c!{} d!()").0.iter().all(|t| t.parent.is_none()));
+    }
+
+    #[test]
     fn a_macro_that_is_handed_an_include_can_have_the_path() {
         let hands = |text: &str| Names::of(text).hands();
         assert!(hands("m!(include_str);\n") && hands("m!(include_str!, 1);\n") && hands("use std::include_str as inc;\nm!(inc);\n"));
@@ -2117,6 +2193,19 @@ version = "0.1.0"
             "read(format!(\"{}{}\", \"a7.\", \"up.sql\"))",
             "read(dir.join(\"a7.up\").with_extension(\"sql\"))",
             "read([\"d/a7.up\", \".sql\"].concat())",
+            // More pieces, in whatever puts them one after the other.
+            "read([\"d/a\", \"7.u\", \"p.sql\"].concat())",
+            "read(concat!(\"d/a7\", \".up\", \".sql\"))",
+            "read(\"d/a7\".to_owned() + \".up.sql\")",
+            "for n in ['a', 'b'] { read(format!(\"d/{n}7.up.sql\")) }",
+            "for n in [b'\\x61'] { read(format!(\"d/{}7.up.sql\", n as char)) }",
+            "let n = format!(\"{}7\", \"a\"); read(format!(\"d/{n}.up.sql\"))",
+            "for n in 0..9 { read(format!(\"d/a{n}\") + \".up.sql\") }",
+            // Another extension.
+            "read(Path::new(\"d/a7.up.txt\").with_extension(\"sql\"))",
+            "read(\"d/a7.up.txt\".replace(\".txt\", \".sql\"))",
+            "read(\"d/a7.up.txt\".replace(\"txt\", \"sql\"))",
+            "read(format!(\"{d}/{}\", \"e/a7.up.sql\"))",
         ] {
             assert!(can(code), "{code}");
         }
@@ -2129,9 +2218,20 @@ version = "0.1.0"
             "read(dir.join(\"a7\").with_extension(\"sql\"))",
             "read(\"a7.up\")",
             "read(\"{a7.up.sql\")",
+            // The whole name is no piece, nor is one with this extension its stem.
+            "read(\"e/a7.up.sql\")",
+            "read(\"e/a7.up.sql\"); f.ends_with(\".sql\")",
+            "read([\"a\", \"7.up\"].concat())",
+            "read(\"d/7.up.sql\" as &'a str)",
         ] {
             assert!(!can(code), "{code}");
         }
+        let can = |code: &str, name: &str| Names::put_together(&[&Names::of(&format!("fn main() {{\n    {code};\n}}\n"))], name);
+        // A Rust file: many have the same name.
+        assert!(can("read(format!(\"src/{n}.rs\", n = \"gone\"))", "gone.rs"));
+        assert!(!can("read(format!(\"{d}/{}\", \"src/a/mod.rs\"))", "mod.rs"));
+        // Numbers alone are a name only when there is a variable.
+        assert!(can("read(format!(\"d/{n}\"))", "77") && can("read(format!(\"d/7{n}\"))", "77") && !can("read(dir.join(\"x\"))", "77"));
     }
 
     #[test]
