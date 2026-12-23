@@ -829,9 +829,9 @@ impl Names {
 
     /// Whether a path here can lead to `path`, a file that is gone, `/` between its parts and from any directory above
     /// it: a string whose parts end `path`'s (with a `..` past its start, one with `path`'s file name; what follows a
-    /// `=`, as in `rerun-if-changed=`, counts too), the path of an include only when `path` isn't a Rust file and this
-    /// doesn't read others, a path an include builds that can end in its name, or for a Rust file a `#[path]` that
-    /// names a directory above it.
+    /// `=`, as in `rerun-if-changed=`, counts too, and in a build script what follows the last `{...}`), the path of an
+    /// include only when `path` isn't a Rust file and this doesn't read others, a path an include builds that can end in its
+    /// name, or for a Rust file a `#[path]` that names a directory above it.
     pub fn path(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         let rust = name.rsplit_once('.').is_some_and(|(_, e)| e == "rs");
@@ -847,8 +847,13 @@ impl Names {
             }
         };
         let after_eq = |s: &str| s.rsplit_once('=').is_some_and(|(_, v)| ends(v));
+        // The text of a `format!`, whose last variable can be any directory or a part of its name: `{dir}/a.txt`, `v{n}-x/a.txt`.
+        let after_variable = |s: &str| {
+            let after = s.rsplit_once('}').filter(|_| self.reads).map(|(_, after)| after);
+            after.is_some_and(|after| ends(after) || (after.contains('/') && path.ends_with(after)))
+        };
         let strings = self.strings.iter().filter(|(_, included)| rust || self.reads || *included);
-        strings.map(|(s, _)| s.as_str()).any(|s| ends(s) || after_eq(s))
+        strings.map(|(s, _)| s.as_str()).any(|s| ends(s) || after_eq(s) || after_variable(s))
             || (rust && self.dirs.iter().any(|d| above(d)))
             || (!self.files.is_empty() && self.files.contains(&normalize(path)))
             || self.built.iter().any(|end| match end.as_deref() {
@@ -1132,7 +1137,7 @@ pub(crate) fn put_together<'a>(strings: impl Iterator<Item = &'a str>, name: &st
     let split = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty());
     let is_rust = split.is_some_and(|(_, end)| end == "rs");
     let mut pieces = BTreeSet::new();
-    let (mut whole, mut varies) = (false, false);
+    let (mut whole, mut varies, mut after_variable) = (false, false, false);
     for string in strings {
         // With another extension: `with_extension`, or a `replace`.
         if let Some((stem, end)) = string.rsplit_once('.')
@@ -1148,11 +1153,15 @@ pub(crate) fn put_together<'a>(strings: impl Iterator<Item = &'a str>, name: &st
         }
         // Many files have the name of a Rust file (`mod.rs`), so for one the string has to lead to it.
         whole |= rest.is_empty() && string.starts_with('{') && !is_rust;
+        // The variable is the directory: `{dir}data.txt`.
+        after_variable |= rest == name && rest.len() < string.len();
         pieces.extend(Some(rest).filter(|t| name.contains(t)));
     }
     pieces.remove("");
+    // A stem and an extension, of one part or more (`with_extension("d.ts")`).
+    pieces.insert(".");
     let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    let numbers = varies || !is_number(name);
+    let numbers = varies || !name.split('.').all(is_number);
     // Up to where in `name` the pieces so far can reach.
     let mut reach = BTreeSet::from([0]);
     for at in 0..name.len() {
@@ -1161,7 +1170,7 @@ pub(crate) fn put_together<'a>(strings: impl Iterator<Item = &'a str>, name: &st
             reach.extend(ends.filter(|&end| pieces.contains(&name[at..end]) || (numbers && is_number(&name[at..end]))));
         }
     }
-    reach.contains(&name.len()) || split.is_some_and(|(stem, end)| reach.contains(&stem.len()) && pieces.contains(end))
+    after_variable || reach.contains(&name.len())
 }
 
 /// Where `word` is in `code`, as a whole identifier.
@@ -2206,6 +2215,8 @@ version = "0.1.0"
             "read(\"d/a7.up.txt\".replace(\".txt\", \".sql\"))",
             "read(\"d/a7.up.txt\".replace(\"txt\", \"sql\"))",
             "read(format!(\"{d}/{}\", \"e/a7.up.sql\"))",
+            "read(format!(\"{d}a7.up.sql\", d = \"d/\"))",
+            "read(dir.join(\"a7\").with_extension(\"up.sql\"))",
         ] {
             assert!(can(code), "{code}");
         }
@@ -2232,6 +2243,22 @@ version = "0.1.0"
         assert!(!can("read(format!(\"{d}/{}\", \"src/a/mod.rs\"))", "mod.rs"));
         // Numbers alone are a name only when there is a variable.
         assert!(can("read(format!(\"d/{n}\"))", "77") && can("read(format!(\"d/7{n}\"))", "77") && !can("read(dir.join(\"x\"))", "77"));
+        assert!(can("read(format!(\"d/{n}\"))", "1.2") && !can("read(dir.join(\"x\"))", "1.2"));
+    }
+
+    #[test]
+    fn a_variable_in_a_build_script_can_be_any_directory_or_a_part_of_its_name() {
+        let text = |path: &str| format!("fn main() {{\n    read(format!(\"{path}\"));\n}}\n");
+        let script = |path: &str, gone: &str| Names::of(&text(path)).reading().path(gone);
+        for path in ["{d}/data.txt", "{d}/t/data.txt", "x/v{n}/t/data.txt", "x{n}1/t/data.txt", "{d}/../y/data.txt"] {
+            assert!(script(path, "/w/a/x1/t/data.txt"), "{path}");
+        }
+        assert!(script("v{n}-x/data.txt", "/w/a/v1-x/data.txt") && script("{d}/src/gone.rs", "/w/a/src/gone.rs"));
+        for path in ["{d}/u/data.txt", "{n}u/data.txt", "{n}.txt", "{n}a.txt", "data.txt/{n}"] {
+            assert!(!script(path, "/w/a/x1/t/data.txt"), "{path}");
+        }
+        // Elsewhere it is a path that the program opens when it runs.
+        assert!(!Names::of(&text("{d}/src/lib.rs")).path("/w/a/src/lib.rs"));
     }
 
     #[test]

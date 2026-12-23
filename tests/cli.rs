@@ -2130,6 +2130,24 @@ fn affected_cant_tell_when_a_deleted_file_is_named_by_a_build_script_or_a_target
     );
 }
 
+#[test]
+fn affected_cant_tell_when_a_deleted_file_is_named_after_a_variable_in_a_build_script() {
+    let script = |dir: &str, text: &str| {
+        let read = format!("let dir = {dir};\n        std::fs::read(format!(\"{text}\")).unwrap();");
+        format!("fn main() {{\n    if std::env::var_os(\"CARGO_FEATURE_X\").is_some() {{\n        {read}\n    }}\n}}\n")
+    };
+    let package = "env!(\"CARGO_MANIFEST_DIR\")";
+    cant_tell_each(
+        "deleted-after-variable",
+        &[
+            ("a directory", "lone/data.txt", &[("lone/build.rs", &script(package, "{dir}/data.txt"))]),
+            ("a directory, for a Rust file", "lone/src/gone.rs", &[("lone/build.rs", &script(package, "{dir}/src/gone.rs"))]),
+            ("a part of a directory's name", "lone/v1-x/data.txt", &[("lone/build.rs", &script("1", "v{dir}-x/data.txt"))]),
+            ("a directory and its separator", "lone/data.txt", &[("lone/build.rs", &script("\"./\"", "{dir}data.txt"))]),
+        ],
+    );
+}
+
 /// Cargo says nothing of a package that it didn't load, so its script is found by its manifest.
 #[test]
 fn affected_cant_tell_when_the_build_script_of_a_package_cargo_didnt_load_names_a_deleted_file() {

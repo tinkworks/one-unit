@@ -265,11 +265,14 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   A build script can also put the name of a file together from its strings, its character literals and numbers, one after the
   other: the text of a `format!` and what goes in it, `["da", "ta.txt"].concat()`, `concat!("da", "ta.txt")`, or a stem and an
   extension (`join("data").with_extension("txt")`), also of a string with another one (`"data.proto".replace(".proto", ".txt")`).
-  That counts for a file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the
-  script reads the file only under a `cfg` or a feature, or an earlier build left in `OUT_DIR` what it made of the file: a name
-  with a part from the environment, a listed directory or another program, or with a part of a string that is cut or changed in
-  another way (`"my-data.txt".replace('-', "_")`, `"my_data.txt".trim_start_matches("my_")`). Name the file itself in the crate's
-  [`reads`](#lists-in-cargotoml): a deletion is then 125, as the list names a path that doesn't exist.
+  The variable of a `format!` can also be any directory, or a part of its name (`format!("{dir}/data.txt")`). This counts for a
+  file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the script reads the
+  file only under a `cfg` or a feature, or an earlier build left in `OUT_DIR` what it made of the file: a name with a part from
+  the environment, a listed directory, another program, a range of characters (`'a'..='c'`) or a word of the code (`true`,
+  `stringify!(data)`), or with a part of a string that is cut or changed in another way (`"my-data.txt".replace('-', "_")`,
+  `"my_data.txt".trim_start_matches("my_")`, `with_extension("")`), or a file whose directory has its name in two strings
+  (`["my", "data/a.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion is then
+  125, as the list names a path that doesn't exist.
 
   An include is among a macro's tokens when its name is anywhere in a macro call's
   brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
