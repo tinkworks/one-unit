@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::platforms::{self, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space};
+use crate::platforms::{self, Uses, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space};
 
 /// How a path is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +66,8 @@ pub struct Named {
     climbs: bool,
     /// What each string ends in, past its last separator.
     ends: BTreeSet<String>,
+    /// The character literals.
+    chars: BTreeSet<String>,
     /// A macro has an `include!` whose path can't be read: any string here may be it.
     any_code: bool,
 }
@@ -254,6 +256,21 @@ impl Text {
         if raw || !text.contains('\\') { text } else { unescape(&text) }
     }
 
+    /// What each character literal says. The lexer blanked it too, and no lifetime starts with a blank.
+    pub(crate) fn chars(&self) -> BTreeSet<String> {
+        let mut chars = BTreeSet::new();
+        let mut at = 0;
+        while let Some(open) = self.code[at..].iter().position(|&b| b == b'\'').map(|p| at + p) {
+            let len = self.code[open + 1..].iter().take_while(|&&b| b == b' ').count();
+            at = open + 1 + len;
+            if len > 0 && self.code.get(at) == Some(&b'\'') {
+                chars.insert(unescape(&String::from_utf8_lossy(&self.clean[open + 1..at])));
+                at += 1;
+            }
+        }
+        chars
+    }
+
     /// The end of the bracket at `at`, if there is one.
     pub(crate) fn shut(&self, at: usize) -> Option<usize> {
         let shut = match self.code.get(at)? {
@@ -350,7 +367,7 @@ impl Named {
     pub fn of(text: &str) -> Named {
         let text = Text::read(text);
         let code = &text.code;
-        let mut named = Named::default();
+        let mut named = Named { chars: text.chars(), ..Named::default() };
         for at in platforms::words(code, "mod") {
             let name_at = skip_space(code, at + 3);
             let (name, len) = mod_name(code, name_at);
@@ -361,7 +378,8 @@ impl Named {
         }
 
         let tokens = macro_tokens(code);
-        let in_rules = |at: usize| tokens.iter().any(|t| t.rules && t.open < at && at < t.shut);
+        let in_rules = |at: usize| tokens.around(at).any(|t| t.rules);
+        let uses = Uses::of(code);
         // The strings that an include reads.
         let mut read = BTreeSet::new();
         let mut includes =
@@ -376,7 +394,7 @@ impl Named {
                     let from = text.quotes.partition_point(|q| q.0 < open);
                     read.extend(text.quotes[from..].iter().take_while(|q| q.1 < end).map(|q| q.0));
                     named.include(&text.pieces(open + 1, end - 1, 0), how, in_rules(at));
-                } else if let Some(public) = platforms::use_of(code, at) {
+                } else if let Some(public) = uses.public(code, at) {
                     if ident(code, bang) == "as" {
                         let (alias, _) = mod_name(code, skip_space(code, bang + 2));
                         // Another file can call it by this name.
@@ -387,7 +405,7 @@ impl Named {
                     } else if public && i >= own {
                         named.built.push(Built { end: None, elsewhere: true });
                     }
-                } else if tokens.iter().any(|t| t.open < at && at < t.shut) {
+                } else if tokens.around(at).next().is_some() {
                     // A macro is handed the name, or writes the rest of the call from what it is handed.
                     named.built.push(Built { end: None, elsewhere: in_rules(at) });
                 }
@@ -517,9 +535,9 @@ impl Named {
         let path = fold(path);
         let Some((above, name)) = path.rsplit_once('/') else { return false };
         let dir = platforms::last(above);
-        let ends: Vec<String> = script.iter().flat_map(|n| &n.ends).map(|end| fold(end)).collect();
+        let ends: Vec<String> = script.iter().flat_map(|n| n.ends.iter().chain(&n.chars)).map(|end| fold(end)).collect();
         script.iter().flat_map(|n| &n.written).flat_map(|w| &w.tail).any(|part| fold(part) == dir)
-            && platforms::put_together(&ends.iter().map(String::as_str).collect(), name)
+            && platforms::put_together(ends.iter().map(String::as_str), name)
     }
 
     /// The files that this one, at `place`, takes in as Rust, as far as they can be read: what an `include!` or a `#[path]`

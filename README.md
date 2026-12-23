@@ -262,12 +262,17 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   anything. A crate whose file may name it is linted too, and one that still may after that is named as gone, since
   the build that turns that `cfg` on is broken.
 
-  A build script can also put the name of a file that isn't Rust together from its strings: a stem and an extension
-  (`join("data").with_extension("txt")`), or the text of a `format!` with strings or numbers for its variables. That counts for
-  a file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the script reads the
+  A build script can also put the name of a file together from its strings, its character literals and numbers, one after the
+  other: the text of a `format!` and what goes in it, `["da", "ta.txt"].concat()`, `concat!("da", "ta.txt")`, or a stem and an
+  extension (`join("data").with_extension("txt")`), also of a string with another one (`"data.proto".replace(".proto", ".txt")`).
+  The variable of a `format!` can also be any directory, or a part of its name (`format!("{dir}/data.txt")`). This counts for a
+  file of its own crate, and [below](#files-of-another-crate) says when for one of another. Not seen, when the script reads the
   file only under a `cfg` or a feature, or an earlier build left in `OUT_DIR` what it made of the file: a name with a part from
-  the environment, a listed directory or another program, or one cut in another way (`["da", "ta.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion
-  is then 125, as the list names a path that doesn't exist.
+  the environment, a listed directory, another program, a range of characters (`'a'..='c'`) or a word of the code (`true`,
+  `stringify!(data)`), or with a part of a string that is cut or changed in another way (`"my-data.txt".replace('-', "_")`,
+  `"my_data.txt".trim_start_matches("my_")`, `with_extension("")`), or a file whose directory has its name in two strings
+  (`["my", "data/a.txt"].concat()`). Name the file itself in the crate's [`reads`](#lists-in-cargotoml): a deletion is then
+  125, as the list names a path that doesn't exist.
 
   An include is among a macro's tokens when its name is anywhere in a macro call's
   brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
@@ -371,8 +376,8 @@ users are linted, also one below a path that `--ignore` names, as that is about 
   readme or changelog, by its name (with no extension, `.md` or `.txt`), counts only when a string names it;
 - a `#[path]`, `include!`, manifest or symlink to a Rust file that reads the changed one in turn;
 - a build script with its name in a string, or that of a directory above it, in the script or in a module of it;
-- a build script with the pieces of its name in strings, if it isn't a Rust file: a stem and an extension, or the text of a
-  `format!` and what goes in it. A string also has to name the directory it is in, and the script has to go up from its own
+- a build script with the pieces of its name in strings, if it isn't a Rust file, as [above](#affected) for a deleted file of
+  its own crate. A string also has to name the directory it is in, and the script has to go up from its own
   (`..`, `parent()`, `ancestors()` or `pop()`), unless the file is below its package's.
 
 Some crates only may read the file, and these are linted. Their tests run when rustc says that it read the file, or a
