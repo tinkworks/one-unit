@@ -1,5 +1,9 @@
 //! Runs one test, or lints one crate, and says whether it passed.
 
+// The library has no such need.
+#[cfg(not(unix))]
+compile_error!("the one-unit command needs a Unix system, such as Linux or macOS");
+
 mod affected;
 mod check;
 mod depinfo;
@@ -633,6 +637,23 @@ pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+/// A path for a message: one that isn't UTF-8 is quoted as git does, so that it says which file it is.
+pub(crate) fn path_text(path: &Path) -> String {
+    if let Some(text) = path.to_str() {
+        return text.to_owned();
+    }
+    let mut text = String::from("\"");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'"' | b'\\' => text.extend(['\\', byte.into()]),
+            b' '..=b'~' => text.push(byte.into()),
+            7..=13 => text.extend(['\\', b"abtnvfr"[usize::from(byte - 7)].into()]),
+            _ => text.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    text + "\""
+}
+
 /// `text` without what ends a line or moves the cursor: a file can have any name, and one crate has one line.
 fn one_line(text: &str) -> String {
     text.chars().flat_map(|c| if c.is_control() { c.escape_default().collect() } else { vec![c] }).collect()
@@ -905,7 +926,7 @@ impl Change {
 
     /// These files from the git top level, for a message.
     fn shown(&self, files: &[&Path]) -> String {
-        files.iter().map(|f| f.strip_prefix(&self.top).unwrap_or(f).display().to_string()).collect::<Vec<_>>().join(", ")
+        files.iter().map(|f| path_text(f.strip_prefix(&self.top).unwrap_or(f))).collect::<Vec<_>>().join(", ")
     }
 
     /// Why no changed file belongs to a crate.
@@ -1226,6 +1247,16 @@ mod tests {
         assert_eq!(quoted("test(a)"), "'test(a)'");
         assert_eq!(quoted("test(it's)"), r"'test(it'\''s)'");
         assert_eq!(quoted(""), "''");
+    }
+
+    #[test]
+    fn a_path_that_isnt_utf8_is_quoted_as_git_does() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let text = |path: &[u8]| path_text(Path::new(OsStr::from_bytes(path)));
+        assert_eq!(text("a b/é\"\\\n".as_bytes()), "a b/é\"\\\n");
+        // What git 2 prints for this name.
+        assert_eq!(text(b"a b/\xff\xc3\xa9\"\\\x07\x08\t\n\x0b\x0c\r\x01\x7f"), r#""a b/\377\303\251\"\\\a\b\t\n\v\f\r\001\177""#);
     }
 
     #[test]

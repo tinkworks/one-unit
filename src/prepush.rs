@@ -11,7 +11,7 @@ use anyhow::Context;
 use ci_verdict::Config;
 
 use crate::unit::Verdict;
-use crate::{output, quoted, repo, say};
+use crate::{output, path_text, quoted, repo, say};
 
 /// Which steps: those a change plans, the quick ones, or every one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,8 +92,8 @@ impl Prepush {
         }))
     }
 
-    /// The steps to run, in order. `changed` is from the git top level, or `None` when there is no merge base.
-    fn plan(&self, mode: Mode, changed: Option<&[String]>) -> Vec<&Step> {
+    /// The steps to run, in order. `changed` is below `top`, or `None` when there is no merge base.
+    fn plan(&self, mode: Mode, top: &Path, changed: Option<&[PathBuf]>) -> Vec<&Step> {
         let mut steps: Vec<&Step> = self.steps.iter().filter(|step| mode != Mode::Quick || step.quick).collect();
         if mode == Mode::All {
             return steps;
@@ -105,7 +105,7 @@ impl Prepush {
         if changed.is_empty() {
             return Vec::new();
         }
-        let checks = match self.checks(changed) {
+        let checks = match self.checks(top, changed) {
             Ok(checks) => checks,
             Err(e) => {
                 say(&format!("{e:#}"));
@@ -118,10 +118,16 @@ impl Prepush {
     }
 
     /// Which checks the change needs, from the path table.
-    fn checks(&self, changed: &[String]) -> anyhow::Result<BTreeMap<String, bool>> {
+    fn checks(&self, top: &Path, changed: &[PathBuf]) -> anyhow::Result<BTreeMap<String, bool>> {
         let text = fs::read_to_string(&self.verdict).with_context(|| format!("can't read {}", self.verdict.display()))?;
         let config = Config::parse(&text).map_err(|e| anyhow::anyhow!("{} doesn't load: {e}", self.verdict.display()))?;
-        Ok(config.plan(changed).checks.into_iter().map(|(name, check)| (name, check.run)).collect())
+        // As the table wants them: text, from the git top level. With another name in its place, a path could miss its pattern.
+        let changed = changed.iter().map(|file| {
+            let file = file.strip_prefix(top).unwrap_or(file);
+            let isnt = || format!("can't ask {} about {}, which isn't UTF-8", self.verdict.display(), path_text(file));
+            file.to_str().map(str::to_owned).with_context(isnt)
+        });
+        Ok(config.plan(&changed.collect::<anyhow::Result<Vec<_>>>()?).checks.into_iter().map(|(name, check)| (name, check.run)).collect())
     }
 
     /// Plans for the change since `base` (or the configured one) and runs the steps, or prints them with `plan_only`.
@@ -129,12 +135,12 @@ impl Prepush {
         let base = base.map_or_else(|| self.base.clone(), str::to_owned);
         let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end());
         let changed = if let Ok(merge_base) = repo::merge_base(&top, &base) {
-            Some(relative(&top, &repo::changed_files(&top, &merge_base)?))
+            Some(repo::changed_files(&top, &merge_base)?)
         } else {
             say(&format!("no merge base with {base}: checking everything"));
             None
         };
-        let steps = self.plan(mode, changed.as_deref());
+        let steps = self.plan(mode, &top, changed.as_deref());
         if plan_only {
             for step in &steps {
                 println!("{}", step.name);
@@ -245,11 +251,6 @@ fn step(value: &serde_json::Value, i: usize, manifest: &str) -> anyhow::Result<S
         missing: text("missing")?,
         why: text("why")?,
     })
-}
-
-/// The changed files, from the git top level, as the path table wants them.
-fn relative(top: &Path, files: &[PathBuf]) -> Vec<String> {
-    files.iter().map(|file| file.strip_prefix(top).unwrap_or(file).to_string_lossy().into_owned()).collect()
 }
 
 /// What a step that can't tell said, to show in its place: its own lines, or the end of its output.

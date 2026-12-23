@@ -604,6 +604,12 @@ fn affected_wont_pass_a_changed_file_no_step_covers() {
 /// file system doesn't (macOS). The checkout lacks the file, and git lists it as deleted.
 #[cfg(unix)]
 fn commit_odd_name(ws: &Ws, dir: &str) {
+    commit_odd(ws, dir, b".txt");
+}
+
+/// [`commit_odd_name`], with this after the odd byte.
+#[cfg(unix)]
+fn commit_odd(ws: &Ws, dir: &str, rest: &[u8]) {
     use std::ffi::OsStr;
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
@@ -628,7 +634,8 @@ fn commit_odd_name(ws: &Ws, dir: &str) {
     };
     let blob = git(&["hash-object", "-w", "--stdin"].map(OsStr::new), b"x\n");
     let mut cacheinfo = format!("100644,{blob},{dir}/odd").into_bytes();
-    cacheinfo.extend_from_slice(b"\xff.txt");
+    cacheinfo.push(b'\xff');
+    cacheinfo.extend_from_slice(rest);
     git(&[OsStr::new("update-index"), OsStr::new("--add"), OsStr::new("--cacheinfo"), OsStr::from_bytes(&cacheinfo)], b"");
     git(&["commit", "--quiet", "--message", "odd"].map(OsStr::new), b"");
 }
@@ -648,7 +655,8 @@ fn affected_reads_a_path_that_isnt_utf8() {
     assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(125), "{err}");
-    assert!(last(&err).contains("docs/odd"), "{err}");
+    // Named as git does.
+    assert!(last(&err).contains(r#"can't tell, "docs/odd\377.txt" changed and no step covers it"#), "{err}");
 
     // In a crate: a change to it, never dropped.
     let ws = Ws::new("odd-inside");
@@ -656,6 +664,41 @@ fn affected_reads_a_path_that_isnt_utf8() {
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+}
+
+/// The features before the change are read from a copy with what the change removed: a file whose name isn't UTF-8, where the disk
+/// takes one (not macOS), and a link that leads to such a name, which any disk takes.
+#[cfg(unix)]
+#[test]
+fn affected_reads_the_old_features_beside_a_path_that_isnt_utf8() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let passes = |ws: &Ws| {
+        ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(last(&err).contains("for changed features clippy and test app, lone ("), "{err}");
+    };
+    let ws = Ws::with_shared("odd-features");
+    commit_odd_name(&ws, "base");
+    passes(&ws);
+
+    let ws = Ws::with_shared("odd-link");
+    let link = ws.dir.join("base/link");
+    std::os::unix::fs::symlink(OsStr::from_bytes(b"odd\xff.txt"), &link).unwrap();
+    ws.commit("link");
+    fs::remove_file(link).unwrap();
+    passes(&ws);
+
+    // A crate there could have asked for a feature. Where the disk takes the name, it is put back.
+    if cfg!(target_os = "macos") {
+        let ws = Ws::with_shared("odd-manifest");
+        commit_odd(&ws, "base", b"/Cargo.toml");
+        ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(125), "{err}");
+        assert!(last(&err).contains("this disk can't hold a manifest whose path isn't UTF-8"), "{err}");
+    }
 }
 
 /// The table with this list, for the root manifest (`workspace`) or a crate's (`package`).
@@ -4498,6 +4541,26 @@ fn prepush_plans_the_steps_a_change_needs() {
     // No merge base: everything, never nothing.
     let (_, steps, err) = planned(&ws, &["--base", "no-such-branch"]);
     assert_eq!(steps, ["rust", "docs", "any"], "{err}");
+}
+
+/// A path table is text, so it can't be asked about a name that isn't. `?` is one byte of a path, and the character that would
+/// stand for the odd byte has three: the step would be left out.
+#[cfg(unix)]
+#[test]
+fn prepush_runs_every_step_for_a_path_that_isnt_utf8() {
+    let ws = Ws::new("prepush-odd");
+    gate(&ws, STEPS);
+    ws.write("ci-verdict.toml", "[check.rust]\npaths = [\"docs/odd?.txt\"]\n\n[check.docs]\npaths = [\"docs/**\"]\n");
+    ws.commit("the gate");
+    commit_odd_name(&ws, "docs");
+    let (code, steps, err) = planned(&ws, &["--base", "HEAD~1"]);
+    assert_eq!((code, steps.len()), (Some(0), 0), "added and gone again: {err}");
+    let (code, steps, err) = planned(&ws, &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(steps, ["rust", "docs", "any"], "{err}");
+    assert!(err.contains(r#"one-unit: can't ask ci-verdict.toml about "docs/odd\377.txt", which isn't UTF-8"#), "{err}");
+    let (_, steps, err) = planned(&ws, &["--quick"]);
+    assert_eq!(steps, ["any"], "{err}");
 }
 
 #[test]

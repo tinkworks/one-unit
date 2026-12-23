@@ -2,9 +2,11 @@
 //! reads the features before the change from. Nothing else here writes, except what cargo itself writes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::{ErrorKind, Write};
+use std::os::unix::{ffi::OsStrExt, fs::symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -25,23 +27,12 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 }
 
 /// Paths from `git -z`, as bytes: a name needn't be UTF-8.
-fn paths(bytes: &[u8]) -> anyhow::Result<Vec<PathBuf>> {
+fn paths(bytes: &[u8]) -> Vec<PathBuf> {
     bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(path).collect()
 }
 
-#[cfg(unix)]
-#[expect(clippy::unnecessary_wraps, reason = "the other platforms' `path` can fail")]
-fn path(bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-}
-
-/// Where a path can't be a byte string, one that isn't UTF-8 can't be judged.
-#[cfg(not(unix))]
-fn path(bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    let text = std::str::from_utf8(bytes)
-        .with_context(|| format!("can't tell, git printed a path that isn't UTF-8: {}", String::from_utf8_lossy(bytes)))?;
-    Ok(PathBuf::from(text))
+fn path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(OsStr::from_bytes(bytes))
 }
 
 fn git_bytes(dir: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -328,7 +319,7 @@ pub(crate) fn changed_files(top: &Path, merge_base: &str) -> anyhow::Result<Vec<
 /// The files that git neither tracks nor ignores: `what` in `dir`, or all below it for `.`.
 pub(crate) fn untracked(dir: &Path, what: &str) -> anyhow::Result<Vec<PathBuf>> {
     let listed = git_bytes(dir, &["ls-files", "--others", "--exclude-standard", "-z", "--", what])?;
-    Ok(paths(&listed)?.into_iter().map(|p| dir.join(p)).collect())
+    Ok(paths(&listed).into_iter().map(|p| dir.join(p)).collect())
 }
 
 /// [`changed_files`], with what `untracked` says of those, asked after git compared the others.
@@ -341,7 +332,7 @@ pub(crate) fn changed(
         top,
         &["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "--no-relative", "--no-ext-diff", merge_base, "--"],
     )?;
-    let mut files: Vec<PathBuf> = paths(&tracked)?.into_iter().map(|p| top.join(p)).chain(untracked()?).collect();
+    let mut files: Vec<PathBuf> = paths(&tracked).into_iter().map(|p| top.join(p)).chain(untracked()?).collect();
     files.sort();
     files.dedup();
     Ok(files)
@@ -697,7 +688,7 @@ pub(crate) fn tracked(top: &Path) -> anyhow::Result<Vec<(PathBuf, bool)>> {
         let tab = entry.iter().position(|b| *b == b'\t').context("can't read what `git ls-files --stage` says")?;
         let (link, name) = (entry.starts_with(b"120000 "), &entry[tab + 1..]);
         if link || name.ends_with(b".rs") {
-            files.push((top.join(path(name)?), link));
+            files.push((top.join(path(name)), link));
         }
     }
     Ok(files)
@@ -707,7 +698,7 @@ pub(crate) fn tracked(top: &Path) -> anyhow::Result<Vec<(PathBuf, bool)>> {
 pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // A directory that is ignored whole, such as `target/`, git names without its files: each is looked
     // into, but not where cargo builds or npm installs.
-    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?)?;
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?);
     let listed = listed.into_iter().map(|f| top.join(f));
     let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
     while let Some(dir) = whole.pop() {
@@ -715,7 +706,7 @@ pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
         if skip || !dir.is_dir() {
             continue;
         }
-        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?)?;
+        let listed = paths(&git_bytes(&dir, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "*.rs"])?);
         ignored.extend(listed.into_iter().map(|f| dir.join(f)));
     }
     Ok(ignored)
@@ -859,7 +850,7 @@ fn grep(dir: &Path, flags: &[&str], patterns: &BTreeSet<String>, pathspecs: &[&s
         args.join(" "),
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(paths(&out.stdout)?.into_iter().map(|f| dir.join(f)).collect())
+    Ok(paths(&out.stdout).into_iter().map(|f| dir.join(f)).collect())
 }
 
 /// A checkout as it was at the merge base, in the temporary directory and gone when this is dropped: what the change touched
@@ -896,7 +887,14 @@ impl Before {
         let before = Self { disk: dir.join("disk"), dir, _lock: lock };
 
         let root_lock = root.join("Cargo.lock");
-        let put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([root_lock.as_path()]).collect();
+        let mut put_back: BTreeSet<&Path> = changed.iter().map(PathBuf::as_path).chain([root_lock.as_path()]).collect();
+        let is_text = |path: &&Path| path.to_str().is_some();
+        if !put_back.iter().all(is_text) && !takes_any_name(&before.dir)? {
+            // Then a checkout of the commit before can't have had these here either. A crate can still have been in one.
+            let manifest = put_back.iter().find(|path| !is_text(path) && path.ends_with("Cargo.toml"));
+            anyhow::ensure!(manifest.is_none(), "this disk can't hold a manifest whose path isn't UTF-8");
+            put_back.retain(is_text);
+        }
         let parts: BTreeSet<&Path> = put_back.iter().flat_map(|p| p.ancestors().skip(1)).collect();
         let in_git = put_back.union(&parts).copied().filter(|p| p.starts_with(top)).collect();
         let old = objects(top, merge_base, in_git, &before.dir.join("names"))?;
@@ -913,17 +911,14 @@ impl Before {
                 let path = entry.path();
                 // Git names a repository in this one, and not the files in it.
                 if !parts.contains(&*path) && (entry.file_type()?.is_dir() || !put_back.contains(&*path)) {
-                    link(&path, &before.at(&path))?;
+                    symlink(&path, before.at(&path))?;
                 }
             }
         }
         for path in &put_back {
             let Some(content) = was(path, "blob") else { continue };
-            // A directory lists each entry as `<mode> <name>\0<id>`, and this is the mode of a link.
-            let entry = format!("120000 {}\0", path.file_name().unwrap_or_default().display());
-            let is_link = path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| holds(tree, entry.as_bytes()));
-            if is_link {
-                link(Path::new(str::from_utf8(content)?), &before.at(path))?;
+            if path.parent().and_then(|dir| was(dir, "tree")).is_some_and(|tree| has_link(tree, path.file_name().unwrap_or_default())) {
+                symlink(OsStr::from_bytes(content), before.at(path))?;
             } else {
                 File::create_new(before.at(path))?.write_all(content)?;
             }
@@ -966,26 +961,36 @@ impl Drop for Before {
     }
 }
 
-fn holds(bytes: &[u8], part: &[u8]) -> bool {
-    bytes.windows(part.len()).any(|window| window == part)
+/// Whether git's object of a directory has a link of this name: it lists each entry as `<mode> <name>\0<id>`.
+fn has_link(tree: &[u8], name: &OsStr) -> bool {
+    let entry = [b"120000 ", name.as_bytes(), b"\0"].concat();
+    tree.windows(entry.len()).any(|window| window == entry)
 }
 
-#[cfg(unix)]
-fn link(to: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(to, at)
+/// Whether the disk that `dir` is on takes a name that isn't UTF-8. macOS's doesn't. Leaves a file in `dir`.
+fn takes_any_name(dir: &Path) -> anyhow::Result<bool> {
+    match File::create_new(dir.join(OsStr::from_bytes(b"any\xff"))) {
+        Ok(_) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
-#[cfg(not(unix))]
-fn link(_: &Path, _: &Path) -> std::io::Result<()> {
-    Err(ErrorKind::Unsupported.into())
+/// The name git has for each path at this commit, one a line, in the path's own bytes.
+fn object_names(top: &Path, commit: &str, paths: &BTreeSet<&Path>) -> anyhow::Result<Vec<u8>> {
+    let mut names = Vec::new();
+    for path in paths {
+        let path = path.strip_prefix(top).unwrap_or(path).as_os_str().as_bytes();
+        anyhow::ensure!(!path.contains(&b'\n'), "a file's name has a line end in it");
+        names.extend([commit.as_bytes(), b":", path, b"\n"].concat());
+    }
+    Ok(names)
 }
 
 /// What each path is at this commit, `blob` or `tree`, with the content. Those it doesn't have are left out. `names` is a
 /// file to ask git with.
 fn objects<'a>(top: &Path, commit: &str, paths: BTreeSet<&'a Path>, names: &Path) -> anyhow::Result<BTreeMap<&'a Path, (String, Vec<u8>)>> {
-    let ask: Vec<_> = paths.iter().map(|f| format!("{commit}:{}", f.strip_prefix(top).unwrap_or(f).display())).collect();
-    anyhow::ensure!(!ask.iter().any(|name| name.contains('\n')), "a file's name has a line end in it");
-    fs::write(names, ask.join("\n"))?;
+    fs::write(names, object_names(top, commit, &paths)?)?;
     let out =
         Command::new("git").arg("-C").arg(top).args(["cat-file", "--batch"]).stdin(File::open(names)?).output().context("start git")?;
     anyhow::ensure!(out.status.success(), "`git cat-file` said: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -1170,4 +1175,26 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
         }
     }
     Ok(Workspace { root, nodes, ignore, reads, roots, host: host.to_owned(), all_features })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_is_asked_for_a_path_in_its_own_bytes() {
+        let odd = OsStr::from_bytes(b"/top/odd\xff.txt");
+        let paths = [Path::new("/top"), Path::new("/top/a b"), Path::new(odd)].into();
+        assert_eq!(object_names(Path::new("/top"), "c0", &paths).unwrap(), b"c0:\nc0:a b\nc0:odd\xff.txt\n");
+        assert!(object_names(Path::new("/top"), "c0", &[Path::new("/top/a\nb")].into()).is_err());
+    }
+
+    #[test]
+    fn a_directory_has_a_link_by_its_own_bytes() {
+        let tree = b"100644 a\xff\0iiiiiiiiiiiiiiiiiiii120000 b\xff\0iiiiiiiiiiiiiiiiiiii";
+        assert!(has_link(tree, OsStr::from_bytes(b"b\xff")));
+        for name in [&b"a\xff"[..], b"b\xfe", b"b", "b\u{fffd}".as_bytes()] {
+            assert!(!has_link(tree, OsStr::from_bytes(name)), "{name:?}");
+        }
+    }
 }

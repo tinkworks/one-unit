@@ -24,7 +24,8 @@ In GitHub Actions, with the version pinned:
 ```
 
 Each [release](https://github.com/tinkworks/one-unit/releases) has `one-unit-<target>-v<version>.tar.gz` and its
-`.sha256` for Linux (x86_64 and arm64, static) and macOS (arm64).
+`.sha256` for Linux (x86_64 and arm64, static) and macOS (arm64). The command needs a Unix system and doesn't build for
+Windows. The library (`one_unit::reach` and the others, with `default-features = false`) does.
 
 ## Use
 
@@ -167,7 +168,8 @@ why = "cargo-deny isn't installed"  # and this is said
 
 The change is every file since the merge base with the base, plus uncommitted and untracked ones. `{base}` in a
 `run` is the base. `--plan` prints the steps and runs nothing; `--quick` keeps the quick ones; `--all` runs every one.
-Without a merge base, or when the path table can't be read, every step runs: never nothing. A step that names a check
+Without a merge base, when the path table can't be read, or when the name of a changed file isn't UTF-8, every step runs
+(with `--quick`, every quick one): never nothing. A step that names a check
 the table doesn't have never runs, except with `--all`.
 
 `one-unit plan` is `prepush --plan` in the normal mode. `one-unit hook install` points git at `.githooks/` and writes
@@ -233,7 +235,7 @@ no further: a crate's tests don't reach its users. So a member whose tests alone
 its users aren't linted for that. If the package now gives another one other features, those are followed (see below).
 
 A changed file that no step covers is never a pass. If the steps pass and one of these changed, the answer is
-125, naming the files, relative to the git top level:
+125, naming the files, relative to the git top level (a name that isn't UTF-8 in quotes, as git writes it):
 
 - a file in no crate, such as a root `README.md`, `scripts/` or `docs/`. `--ignore <path>` (repeatable; a file,
   or everything under a directory, from the git top level) is your word that it can't affect any crate. It
