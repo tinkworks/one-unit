@@ -42,6 +42,7 @@ one-unit feature rb-db postgres                         # one feature, no defaul
 one-unit test rb::e2e pg_works -- --features postgres   # the rest goes to cargo
 one-unit affected origin/main                           # what a change touched, and nothing else
 one-unit affected origin/main --all-features            # the same, with the code behind features
+one-unit affected origin/main --plan                    # which crates that would be and why, without building
 one-unit affected origin/main --filterset 'not test(slow_)'  # the tests a nextest filterset matches
 one-unit check                                         # fmt, clippy, deny and the tests, before a push
 one-unit test --stress                                 # the tests on a host overloaded on purpose
@@ -228,7 +229,8 @@ that breaks only such code inside a file that is compiled passes.
 
 Dependents are the members that use a changed crate in cargo's resolved graph for this platform, transitively,
 through `[patch]` and path crates outside the workspace as well. A dev-dependency edge adds its crate but goes
-no further: a crate's tests don't reach its users.
+no further: a crate's tests don't reach its users. So a member whose tests alone use a package that `Cargo.lock` changed is tested, and
+its users aren't linted for that. If the package now gives another one other features, those are followed (see below).
 
 A changed file that no step covers is never a pass. If the steps pass and one of these changed, the answer is
 125, naming the files, relative to the git top level:
@@ -325,6 +327,37 @@ no network or the lockfile isn't beside the root manifest (`resolver.lockfile-pa
 vendored crate, as your checkout no longer has the old version.
 
 It is a fast check before CI, not a replacement for it.
+
+### Plan
+
+`--plan` prints the crates that `affected` would start with, one a line on stdout, each with the first reason found. It compiles
+nothing and runs no build script and no test:
+
+```console
+$ one-unit affected origin/main --plan
+clippy and test core: core/src/lib.rs changed
+clippy app: uses core
+one-unit: only a build tells the rest: it can fail, add crates (one that turns out to read a changed file is tested, and who uses it is linted), or end in 125 (such as for a changed source file that nothing compiles)
+one-unit: planned, nothing was checked: affected origin/main: clippy 2, test 1, of 3 crates (0.20 s)
+```
+
+`affected` runs the list that this prints. The crates that share a changed feature are in it, after the others, so one can have
+two lines. A plan is never an answer about the change:
+
+- **0** is a plan, and nothing is known yet that would keep a run from passing. The last line starts with `planned`, never with `passed`.
+- **125** with lines is a plan of a run that won't pass, whatever the steps say: a file that no step covers changed, a deleted
+  file may still be named, or features can't be read (which a run needs only while there are members it didn't test). The last
+  line has the reason. Such a run is 125, or 1 if a step fails.
+- **125** without lines is no plan: `affected` would stop there too, before it builds, with the same message.
+
+What only a build tells is not in the plan: whether a step fails, which files rustc read, and what a build script says to watch. By
+that, `affected` can test a crate that the plan only lints ("may read a changed file" is one reason for a line, but any linted
+crate can turn out to have read one) and lint the ones that use it. A step for changed features that fails is tried again with more
+crates. And a changed source file that nothing compiled, a missing clippy or nextest, or a `--filterset` that matches no test is 125
+only then.
+
+It starts `cargo metadata`, and `cargo tree` when a `Cargo.toml` or `Cargo.lock` changed. As in a run, these can bring `Cargo.lock` up to
+date and download packages that this machine doesn't have.
 
 ### Files of another crate
 
@@ -465,7 +498,7 @@ run in an empty target directory took 3.3 s, and 0.7 s after a `cargo doc`, beca
 
 | Code | Meaning |
 | --- | --- |
-| 0 | It ran and passed |
+| 0 | It ran and passed. With `--plan`, a plan was printed and nothing ran |
 | 1 | It ran and failed |
 | 2 | Bad usage, such as a line on stdin that isn't `unit name`, or a test's name after a second `--` |
 | 125 | Can't tell: no such test, crate or feature (so `git bisect run` skips a commit from before the feature), the test is ignored, it didn't build, the test harness left no summary of its own, or stdin names no test or can't be read |
@@ -482,7 +515,7 @@ commit, two ends that are the same, a good one that isn't a first-parent ancesto
 build folder or the worktree, and a directory in the way of the worktree. `--manifest-path` or `--target-dir` after `--` is
 bad usage.
 
-`affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
+`affected --plan` is 0 or 125, and [Plan](#plan) says when. `affected` adds these 125s: not a git repository, an unknown base, no merge base, a workspace that doesn't load
 (including a graph that can't be resolved), nothing changed, no changed file in a crate, cargo killed by a
 signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, a wrong
 list in a `Cargo.toml`, and features at the merge base that can't be read (see above). A step that fails, including a
