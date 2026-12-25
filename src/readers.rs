@@ -15,6 +15,8 @@ use one_unit::named::{GIVEN, LISTS, Leads, Named, Place, Targets};
 pub(crate) struct Readers {
     /// Something in the crate names the file: a string, its manifest or a symlink. Its tests can depend on it.
     pub(crate) sure: BTreeMap<usize, BTreeSet<PathBuf>>,
+    /// Those of `sure` whose code doesn't name the file: it lists directories, and one above the file can be among them.
+    pub(crate) lists: BTreeSet<(usize, PathBuf)>,
     /// An include here has a path that can't be read and that can be the file's, or the build script goes up to a path that it
     /// puts together, or has the file below its package. What rustc read tells, and what the script says to watch.
     pub(crate) may: BTreeSet<usize>,
@@ -242,6 +244,7 @@ impl<'a> Sources<'a> {
             self.read.iter().map(|(place, named)| (place, package(place), slashed(place.parent().unwrap_or(self.top)), named)).collect();
         // Who compiles a file that names one is a reader too, and so on.
         let mut looked = 0;
+        let mut named_by = BTreeSet::new();
         while looked < targets.len() {
             looked = targets.len();
             let mut more = Vec::new();
@@ -258,7 +261,7 @@ impl<'a> Sources<'a> {
                     let handed = named.handed(Place { dir, package }, &targets);
                     readers.handed.extend(handed.into_iter().map(|target| (owner, origin[target].to_owned())));
                 }
-                let opens = leads.iter().any(|(&target, leads)| *leads == Leads::Text && targets.changed(target));
+                let opens = leads.iter().any(|(&target, leads)| matches!(leads, Leads::Lists | Leads::Text) && targets.changed(target));
                 readers.through.extend(opens.then(|| (*place).clone()));
                 more.push((slashed(place), package.clone(), origin[first]));
                 // Found through a link to a directory above it, its `..` still goes up from where the directory is.
@@ -282,6 +285,8 @@ impl<'a> Sources<'a> {
                     if leads == Leads::Compiles && own && targets.changed(target) {
                         readers.compiles.insert((owner, file.clone()));
                     }
+                    let by = if leads == Leads::Lists { &mut readers.lists } else { &mut named_by };
+                    by.insert((owner, file.clone()));
                     readers.sure.entry(owner).or_default().insert(file);
                 }
             }
@@ -291,6 +296,7 @@ impl<'a> Sources<'a> {
                 }
             }
         }
+        readers.lists.retain(|at| !named_by.contains(at));
 
         for Root { node, file, .. } in self.workspace.roots.iter().filter(|r| affected::owner(nodes, &r.file) != Some(r.node)) {
             let at = targets.at(&slashed(file));

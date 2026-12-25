@@ -37,7 +37,10 @@ downloaded and nothing else running. In gitoxide's median and mean, a 125 counts
 | gitoxide | 85% | 57% | 23 | 0.43 s | 1.54 s |
 
 - **On newer code, gitoxide's median is 18%.** 7c6f52d has a wider rule for crates that list directories
-  ([#118](https://github.com/tinkworks/one-unit/issues/118)). The other medians are the same there.
+  ([#118](https://github.com/tinkworks/one-unit/issues/118)). The other medians are the same there. With the fix for that issue
+  the median is 20%, and the mean 44% (17% at 7c6f52d): 25 December 2026, Rust 1.100.1, a Linux x86-64 cloud VM with 4 cores, by
+  [the first command below](#measure-it-again). The rest of the gap is crates that go up and name each part of the path, such as
+  `Cargo.lock`, and `gix-testtools`, which goes up, names `tests` and lists directories.
 - **Most of the 125s** are a changed file in no crate, such as a workflow or a changelog. A list of paths to `ignore` is for
   those; none of these repositories has one.
 
@@ -158,7 +161,7 @@ nushell pins. It adds two repositories, and has fd, rustls and gitoxide again:
 | [#113](https://github.com/tinkworks/one-unit/issues/113) | 125 for every deleted file in gitoxide, for one include in a macro (fixed in part) |
 | [#114](https://github.com/tinkworks/one-unit/issues/114) | wrong pass: a lockfile that git ignores |
 | [#116](https://github.com/tinkworks/one-unit/issues/116) | one old warning fails every change |
-| [#118](https://github.com/tinkworks/one-unit/issues/118) | too wide: gitoxide since #110 |
+| [#118](https://github.com/tinkworks/one-unit/issues/118) | too wide: gitoxide since #110 (fixed in part) |
 | [#119](https://github.com/tinkworks/one-unit/issues/119) | slow: up to 1.5 s for a plan, 1.9 s on newer code |
 | [#123](https://github.com/tinkworks/one-unit/issues/123) | wrong pass: a change that breaks only a dependent's test |
 
