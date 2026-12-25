@@ -1,0 +1,138 @@
+# Tried outside tinkworks
+
+`one-unit affected` over the last 100 first-parent commits of five public Rust repositories, and `one-unit test` on a known
+bad commit of each ([#74](https://github.com/tinkworks/one-unit/issues/74)). Everything ran on local clones; nothing was pushed
+to those repositories or opened there.
+
+**In short:** `test` was right 10 times of 10. `affected` had one wrong pass, in a repository that doesn't commit its
+`Cargo.lock`. It leaves out a lot only where the workspace is large and the change is at its edge. For three of the five owners,
+it would fail every change on one old clippy warning.
+
+Measured on 25 December 2026, on a Linux x86-64 cloud VM with 4 cores (Xeon, 2.3 GHz) and 16 GB, with Rust 1.97.0 and one-unit at
+c15e5c4, unless a line says otherwise.
+
+## The repositories
+
+| Repository | Shape | Commits |
+| --- | --- | --- |
+| [sharkdp/fd](https://github.com/sharkdp/fd) | a single crate | 95dc6454d to d5e53849c |
+| [rustls/rustls](https://github.com/rustls/rustls) | 13 crates, two `Cargo.lock`s | f789a3f90 to e3b09eeb8 |
+| [tokio-rs/prost](https://github.com/tokio-rs/prost) | 16 crates, build scripts that run `protoc` and CMake, no committed `Cargo.lock` | 9f5a38101 to 894f4a7f9 |
+| [typst/typst](https://github.com/typst/typst) | 21 crates, git dependencies | 496c1bb09 to 172df910a |
+| [GitoxideLabs/gitoxide](https://github.com/GitoxideLabs/gitoxide) | 76 crates, three `Cargo.lock`s | 883fd8b89 to 068049301 |
+
+## What `affected` leaves out
+
+`one-unit affected <commit>^ --plan` at each commit. "Left out" is neither linted nor tested. The time is with everything
+downloaded and nothing else running.
+
+| Repository | Left out, median | Left out, mean | Can't tell (125) | Median time | Slowest |
+| --- | --- | --- | --- | --- | --- |
+| fd | 0% | 0% | 0 | 0.10 s | 0.11 s |
+| rustls | 0% | 24% | 12 | 0.17 s | 0.42 s |
+| prost | 19% | 28% | 39 | 0.12 s | 0.57 s |
+| typst | 24% | 35% | 4 | 0.25 s | 0.68 s |
+| gitoxide | 85% | 57% | 23 | 0.43 s | 1.54 s |
+
+- **On newer code, gitoxide's median is 18%.** 7c6f52d has a wider rule for crates that list directories
+  ([#118](https://github.com/tinkworks/one-unit/issues/118)). The other medians are the same there.
+- **Most of the 125s** are a changed file in no crate, such as a workflow or a changelog. A list of paths to `ignore` is for
+  those; none of these repositories has one.
+
+## Is what it leaves out safe?
+
+Three checks, because the first alone is weak: these projects merge what passes, and in the whole sample no test of any crate
+went from passing to failing.
+
+1. **The tests.** `cargo nextest run --workspace` at each commit and at its parent, looking for a test that fails only after the
+   change. Doctests didn't run.
+2. **What cargo builds.** The members that cargo builds again when going from the parent to the commit. One that `affected` left
+   out is a hole.
+3. **What tests read.** For typst and gitoxide, all tests ran once under `strace` at the newest commit, to list the files each
+   crate's tests open in the rest of the repository. The list was matched with what each of the 100 commits changed.
+
+| Repository | Commits with tests | Results of left-out crates | Newly failing | Commits with builds compared | A pass with a hole |
+| --- | --- | --- | --- | --- | --- |
+| fd | nothing to leave out | | | | |
+| rustls | 100 | 1,701 | 0 | 100 | 0 |
+| prost | 94 | 26,847 | 0 | 94 | **1** |
+| typst | 100 | 7,808 | 0 | 99 | 0 |
+| gitoxide | 25 | 63,033 | 0 | 99 | 0 |
+
+- **The wrong pass** is prost's 903bf0539, a new version of criterion in two manifests. It moved a package that `prost-derive`
+  uses, and the plan leaves `prost-derive` out. No test failed. Git ignores the lockfile there, so `affected` doesn't see it change
+  ([#114](https://github.com/tinkworks/one-unit/issues/114)).
+- **The reads** found one commit in gitoxide, 3a268c29b, that changes a file (`.gitattributes`) which git opens in the tests of a
+  crate that isn't tested. Those tests passed. This leaves manifests out: many gitoxide tests run cargo, which opens all of them.
+
+**Not covered:**
+
+- gitoxide's tests at the 75 older commits: a run takes 3 minutes there. Checks 2 and 3 cover those commits.
+- Six commits of prost: three don't compile here, with the Rust and the packages of today; one build failed on a missing generated
+  file, probably because we had stopped an earlier one; and two come right after one of those, so they have no parent to compare with.
+- 17 tests of rustls that need IPv6, and 9 to 13 of gitoxide, which fail here at every commit.
+
+## A real run
+
+`one-unit affected <commit>^`, which lints and tests, at the newest commits:
+
+| Repository | Runs | Passed | Why not |
+| --- | --- | --- | --- |
+| fd | 10 | 10 | |
+| typst | 6 | 6 | |
+| rustls | 10 | 0 | one old warning in `rustls-test` |
+| prost | 10 | 0 | one old warning in `prost-types` |
+| gitoxide | 6 | 0 | one old warning in `gix-pathspec` |
+
+The README says that an old warning fails too. Still, for three of five repositories the answer was "FAILED" whatever the change,
+and no test ran ([#116](https://github.com/tinkworks/one-unit/issues/116)).
+
+## `one-unit test` at a known bad commit
+
+The bad commit is the one before a fix, with the tests of the fix (for typst, the fix without its one changed line). Then the same
+test with the whole fix.
+
+| Repository | Fix | Test | Before | After |
+| --- | --- | --- | --- | --- |
+| fd | 84821c4fb | `fd-find::tests test_size_symlinks` | 1 | 0 |
+| rustls | 0f57288d6 | `rustls-test::api tests_with_aws_lc_rs::server_cert_verifier::client_check_server_valid_purpose` | 1 | 0 |
+| prost | c06713594 | `tests decode_error::test_decode_error_map_invalid_wire_type` | 1 | 0 |
+| typst | 4f22c6413 | `typst-library foundations::bytes::tests::test_bytes_to_str_from_str` | 1 | 0 |
+| gitoxide | 153590659 | `gix-object::object commit::message::body::conflicts_below_trailers_are_neither_trailers_nor_body` | 1 | 0 |
+
+The numbers are exit codes: 1 is a failed test, 0 a pass.
+
+## What was filed
+
+| Issue | Kind |
+| --- | --- |
+| [#114](https://github.com/tinkworks/one-unit/issues/114) | wrong pass: a lockfile that git ignores |
+| [#116](https://github.com/tinkworks/one-unit/issues/116) | one old warning fails every change |
+| [#118](https://github.com/tinkworks/one-unit/issues/118) | too wide: gitoxide since #110 |
+| [#119](https://github.com/tinkworks/one-unit/issues/119) | slow: up to 1.5 s for a plan, 1.9 s on newer code |
+
+Nothing crashed.
+
+## Measure it again
+
+In a full clone of one of the repositories, with `one-unit` on `PATH`. For prost, also `protoc` 25.3 with its `include` folder, and
+`git submodule update --init --recursive` at the commits that have a submodule.
+
+```bash
+export RUSTUP_TOOLCHAIN=1.97.0
+git log --first-parent --reverse -100 --format=%H <newest commit> > /tmp/commits
+while read -r c; do
+  git checkout -q --detach "$c" && cargo metadata --format-version 1 > /dev/null 2>&1    # downloads aren't timed
+  echo "$c $(one-unit affected "$c^" --plan 2>&1 | tail -n 1)"
+done < /tmp/commits
+```
+
+For the checks, at each commit in that order, starting at the parent of the first:
+
+```bash
+cargo nextest run --workspace --no-run 2>&1 | grep 'Compiling .*(/'    # the members that cargo builds again
+cargo nextest run --workspace --no-fail-fast
+```
+
+typst's own suite has a harness that nextest can't list. Add `-E 'not binary_id(typst-tests::tests)'` to both, and run it with
+`cargo test -p typst-tests --test tests`.

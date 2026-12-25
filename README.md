@@ -336,6 +336,9 @@ vendored crate, as your checkout no longer has the old version.
 
 It is a fast check before CI, not a replacement for it.
 
+[docs/outside-tinkworks.md](docs/outside-tinkworks.md) has what it leaves out, and what it got wrong, over 100 commits of five public
+repositories.
+
 ### Plan
 
 `--plan` prints the crates that `affected` would start with, one a line on stdout, each with the first reason found. It compiles
