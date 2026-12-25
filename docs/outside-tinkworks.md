@@ -4,9 +4,11 @@
 bad commit of each ([#74](https://github.com/tinkworks/one-unit/issues/74)). Everything ran on local clones; nothing was pushed
 to those repositories or opened there.
 
-**In short:** `test` was right 10 times of 10. `affected` had one wrong pass, in a repository that doesn't commit its
-`Cargo.lock`. It leaves out a lot only where the workspace is large and the change is at its edge. For three of the five owners,
-it would fail every change on one old clippy warning.
+**In short:** `test` was right 10 times of 10. `affected` had one wrong pass among the 500 commits, in a repository that doesn't
+commit its `Cargo.lock`. It also passes a change that breaks only a dependent's test, which matters most where one crate holds
+[the tests of another](#tests-that-live-in-another-crate). It leaves out a lot only
+where the workspace is large and the change is at its edge. For three of the five owners, it would fail every change on one old
+clippy warning.
 
 Measured on 25 December 2026, on a Linux x86-64 cloud VM with 4 cores (Xeon, 2.3 GHz) and 16 GB, with Rust 1.97.0 and one-unit at
 c15e5c4, unless a line says otherwise.
@@ -24,7 +26,7 @@ c15e5c4, unless a line says otherwise.
 ## What `affected` leaves out
 
 `one-unit affected <commit>^ --plan` at each commit. "Left out" is neither linted nor tested. The time is with everything
-downloaded and nothing else running.
+downloaded and nothing else running. In gitoxide's median and mean, a 125 counts with the crates that its plan names.
 
 | Repository | Left out, median | Left out, mean | Can't tell (125) | Median time | Slowest |
 | --- | --- | --- | --- | --- | --- |
@@ -72,6 +74,26 @@ went from passing to failing.
   file, probably because we had stopped an earlier one; and two come right after one of those, so they have no parent to compare with.
 - 17 tests of rustls that need IPv6, and 9 to 13 of gitoxide, which fail here at every commit.
 
+## Tests that live in another crate
+
+The checks above are about crates that are left out. A crate that uses a changed one is linted, and its tests don't run. So a change
+that breaks only such a test is a wrong pass ([#123](https://github.com/tinkworks/one-unit/issues/123)). The README has this under
+[Limits](../README.md#limits).
+
+It happens in rustls, where the crate `rustls-test` has tests of `rustls`. With the change of f39dc10fa in `rustls/src` undone and its
+new test kept, `affected` passes, and `one-unit test` fails on that test (one-unit 5de02f8, Rust 1.100.1).
+
+#123 counts, by paths, how many of the commits that change source and add tests add one in a crate whose source they don't change. It is
+an estimate:
+
+| Repository | Change source and add tests | With a new test in another crate |
+| --- | --- | --- |
+| fd | 18 | 0 |
+| rustls | 21 | 10 |
+| prost | 9 | 2 |
+| typst | 11 | 0 |
+| gitoxide | 58 | 1 |
+
 ## A real run
 
 `one-unit affected <commit>^`, which lints and tests, at the newest commits:
@@ -118,8 +140,9 @@ nushell pins. It adds two repositories, and has fd, rustls and gitoxide again:
 
 - **No wrong pass was found in nushell, by a weaker check:** its whole suite ran at every 20th commit only, and no test began to fail between two
   of them. A break that was repaired in between isn't seen. bat has nothing to leave out.
-- **About half of the crates tested in nushell** were there because something in them is called `glob`
-  ([#112](https://github.com/tinkworks/one-unit/issues/112)). At 5de02f8, with that fixed, 87% are not tested.
+- **Up to half of the crates tested in nushell** were there because something in them is called `glob`
+  ([#112](https://github.com/tinkworks/one-unit/issues/112)): without that rule, 93% would not be tested. At 5de02f8, where a real
+  `glob::glob` still counts, it is 87%.
 - **Real runs depend on the Rust version.** With 1.100.1, 34 of 40 commits of rustls and 4 of 10 of gitoxide passed, so the old warnings of
   [the runs above](#a-real-run) didn't stop them. In fd it was the other way round: 15 of 100 failed on a lint. bat passed 97 of 100, and the
   other 3 were 125. nushell passed 0 of 5, on 5 tests that fail here at every commit.
@@ -137,6 +160,7 @@ nushell pins. It adds two repositories, and has fd, rustls and gitoxide again:
 | [#116](https://github.com/tinkworks/one-unit/issues/116) | one old warning fails every change |
 | [#118](https://github.com/tinkworks/one-unit/issues/118) | too wide: gitoxide since #110 |
 | [#119](https://github.com/tinkworks/one-unit/issues/119) | slow: up to 1.5 s for a plan, 1.9 s on newer code |
+| [#123](https://github.com/tinkworks/one-unit/issues/123) | wrong pass: a change that breaks only a dependent's test |
 
 Nothing crashed.
 
@@ -160,6 +184,8 @@ For the checks, at each commit in that order, starting at the parent of the firs
 cargo nextest run --workspace --no-run 2>&1 | grep 'Compiling .*(/'    # the members that cargo builds again
 cargo nextest run --workspace --no-fail-fast
 ```
+
+The [second run](#a-second-run-with-bat-and-nushell) used `RUSTUP_TOOLCHAIN=1.100.1`, and for nushell the version it pins.
 
 typst's own suite has a harness that nextest can't list. Add `-E 'not binary_id(typst-tests::tests)'` to both, and run it with
 `cargo test -p typst-tests --test tests`.
