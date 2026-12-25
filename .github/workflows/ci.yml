@@ -104,6 +104,7 @@ jobs:
       - run: cargo nextest run --locked --cargo-profile ci --profile ci -E "${TEST:-all()}"
         env:
           TEST: ${{ inputs.test }}
+          CARGO_BUILD_WARNINGS: deny # rustc's warnings fail here too, not only in clippy
 
   # No compiling: dependencies, unused dependencies, workflows, shell, spelling.
   policy:
