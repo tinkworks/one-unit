@@ -17,7 +17,7 @@ pub struct Target<'a> {
     pub names: &'a [(&'a str, bool)],
 }
 
-/// The keys both targets below fix. `target_feature` and `target_has_atomic` aren't: their lists are long, and a
+/// The keys the targets below fix. `target_feature` and `target_has_atomic` aren't: their lists are long, and a
 /// predicate on them counts as unknown.
 const COMMON: [(&str, &str); 3] = [("target_family", "unix"), ("target_pointer_width", "64"), ("target_endian", "little")];
 const UNIX: [(&str, bool); 2] = [("unix", true), ("windows", false)];
@@ -50,6 +50,36 @@ pub const X86_64_LINUX: Target<'static> = Target {
         COMMON[2],
     ],
     names: &UNIX,
+};
+
+/// Linux on 64-bit Arm, with glibc.
+pub const AARCH64_LINUX: Target<'static> = Target {
+    triple: "aarch64-unknown-linux-gnu",
+    values: &[
+        ("target_os", "linux"),
+        ("target_vendor", "unknown"),
+        ("target_arch", "aarch64"),
+        ("target_env", "gnu"),
+        COMMON[0],
+        COMMON[1],
+        COMMON[2],
+    ],
+    names: &UNIX,
+};
+
+/// Windows on x86-64, with Microsoft's C library.
+pub const X86_64_WINDOWS: Target<'static> = Target {
+    triple: "x86_64-pc-windows-msvc",
+    values: &[
+        ("target_os", "windows"),
+        ("target_vendor", "pc"),
+        ("target_arch", "x86_64"),
+        ("target_env", "msvc"),
+        ("target_family", "windows"),
+        COMMON[1],
+        COMMON[2],
+    ],
+    names: &[("unix", false), ("windows", true)],
 };
 
 /// A cfg predicate.
@@ -314,5 +344,20 @@ mod tests {
         let many: Vec<String> = (0..13).map(|i| format!("f{i}")).collect();
         assert!(cfg(&format!("all({})", many.join(", "))).differs(&MAC, &LINUX));
         assert!(!cfg(&format!("all({})", many[..12].join(", "))).differs(&MAC, &LINUX));
+    }
+
+    #[test]
+    fn windows_and_arm_linux_fix_the_same_keys_as_the_others() {
+        let (windows, arm) = (X86_64_WINDOWS, AARCH64_LINUX);
+        assert_eq!(cfg("windows").on(&windows), Some(true));
+        assert_eq!(cfg(r#"any(unix, target_family = "unix")"#).on(&windows), Some(false));
+        assert!(cfg(r#"target_env = "msvc""#).only_on(&windows, &LINUX));
+        assert!(!cfg(r#"target_arch = "x86_64""#).differs(&windows, &LINUX));
+        assert!(cfg(r#"target_arch = "aarch64""#).differs(&arm, &LINUX) && !cfg(r#"target_arch = "aarch64""#).differs(&arm, &MAC));
+        assert!(!cfg(r#"all(unix, target_os = "linux", target_env = "gnu")"#).differs(&arm, &LINUX));
+        let keys = |target: &Target<'static>| target.values.iter().map(|(key, _)| *key).collect::<std::collections::BTreeSet<_>>();
+        for target in [windows, arm, LINUX] {
+            assert_eq!(keys(&target), keys(&MAC), "{}", target.triple);
+        }
     }
 }

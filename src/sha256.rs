@@ -1,4 +1,5 @@
-//! SHA-256, because rustc can say the SHA-256 of each source file as it read it, and `rustdoc` compares that with the file.
+//! SHA-256, because rustc can say the SHA-256 of each source file as it read it, and `rustdoc` compares that with the file. And
+//! `clippy` names what it linted by the digest of its inputs.
 //! Never a defense against anybody, so it isn't worth a dependency. No I/O.
 
 /// The first 32 bits of the fractional parts of the cube roots of the first 64 primes.
@@ -15,7 +16,17 @@ const K: [u32; 64] = [
 ];
 
 /// The digest of `bytes`, in lower-case hexadecimal.
-pub(crate) fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
+    text(&digest(bytes))
+}
+
+/// A digest in lower-case hexadecimal.
+pub fn text(digest: &[u8; 32]) -> String {
+    digest.iter().fold(String::with_capacity(64), |text, byte| text + &format!("{byte:02x}"))
+}
+
+/// The digest of `bytes`.
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
     let mut state = [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19_u32];
     let (blocks, rest) = bytes.as_chunks::<64>();
     for block in blocks {
@@ -31,7 +42,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     for block in tail.as_chunks::<64>().0 {
         compress(&mut state, block);
     }
-    state.iter().fold(String::with_capacity(64), |text, word| text + &format!("{word:08x}"))
+    let mut out = [0; 32];
+    for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *to = word.to_be_bytes();
+    }
+    out
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {

@@ -17,7 +17,6 @@ mod readers;
 mod repo;
 mod run;
 mod rustdoc;
-mod sha256;
 mod stress;
 mod unit;
 
@@ -37,6 +36,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use affected::Krate;
 use depinfo::Artifact;
+use one_unit::clippy;
 use one_unit::deps::Features;
 use range::Range;
 use readers::{Readers, Sources};
@@ -103,10 +103,21 @@ enum Cmd {
         #[arg(long)]
         low_disk: bool,
     },
-    /// Lint every target of one crate; a warning fails.
+    /// Lint every target of one crate; a warning fails. Or, with `--affected`, the crates a change reaches, in every target and
+    /// feature set the repository names.
     Clippy {
-        package: String,
-        #[arg(last = true)]
+        #[arg(required_unless_present = "affected", conflicts_with = "affected")]
+        package: Option<String>,
+        /// Lint the crates that changed since this commit, branch or tag, and the ones that use them, in each of the sets in
+        /// `[[workspace.metadata.one-unit.clippy.sets]]`. A crate is linted once for all the sets where it can't tell the
+        /// difference, and not again until its inputs change.
+        #[arg(long, value_name = "BASE")]
+        affected: Option<String>,
+        /// As for `affected`: a path that can't affect any crate. Repeatable.
+        #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new(), requires = "affected")]
+        ignore: Vec<String>,
+        /// More arguments for cargo. A set has its own, so not with `--affected`.
+        #[arg(last = true, conflicts_with = "affected")]
         cargo: Vec<OsString>,
     },
     /// Build one crate's docs; a warning, such as a broken link, fails.
@@ -301,7 +312,9 @@ fn run(command: Cmd) -> anyhow::Result<Answered> {
             walk(&list::title(unit, names), || test_command(unit, names, &extra), &range).map(Answered::from)
         }
         Cmd::Check { no_test, low_disk } => check::run(!no_test, low_disk).map(Answered::from),
-        Cmd::Clippy { package, cargo: extra } => {
+        Cmd::Clippy { affected: Some(base), ignore, .. } => clippy_affected(&base, &ignore).map(Answered::from),
+        Cmd::Clippy { package, cargo: extra, .. } => {
+            let package = package.context("clippy needs a crate")?;
             let mut cmd = cargo();
             cmd.args(["clippy", "--all-targets", "-p", &package]).args(extra).args(["--", "-D", "warnings"]);
             Ok((check(cmd, &package)?, format!("clippy {package}")).into())
@@ -1121,6 +1134,98 @@ fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra:
             reasons
         }
     };
+    anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({what})", reasons.join("; "));
+    Ok((Verdict::Passed, what))
+}
+
+/// Lints the crates a change since `base` reaches in each of the workspace's sets (`one_unit::clippy`). A set in another workspace has no
+/// graph here to say who uses what, so all its crates are asked for, and the ones whose inputs passed before aren't linted again. So
+/// are all of this one's when the change can reach any of them: by a configuration file, or by the features of a dependency.
+fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> {
+    let (root, metadata) = repo::workspace_metadata()?;
+    let mut sets = clippy::sets(&metadata).context("can't tell")?;
+    let mut platforms: Vec<String> = sets.iter().filter_map(|set| set.target.clone()).collect();
+    platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
+    // Any feature counts as all of them.
+    let change = Change::since(base, ignore, sets.iter().any(|set| !set.features.is_empty()), &platforms)?;
+    let Change { workspace, lists, plan, .. } = &change;
+    let shown = |files: &BTreeSet<PathBuf>| change.shown(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    if !lists.edited.is_empty() {
+        say(&format!("this change edits the list in {}, so it excuses no file yet", shown(&lists.edited)));
+    }
+
+    let reached: BTreeSet<Krate> = plan.changed.iter().chain(&plan.dependents).cloned().collect();
+    let whole = !plan.workspace_wide.is_empty() || change.can_refeature(reached.len());
+    let members = workspace.nodes.iter().filter(|n| n.member).map(|n| n.krate.clone());
+    let crates: BTreeSet<Krate> = if whole { members.collect() } else { reached };
+    let elsewhere = |set: &clippy::Set| !set.workspace.is_empty();
+    if crates.is_empty() && !sets.iter().any(elsewhere) {
+        return Err(change.nothing());
+    }
+    for set in sets.iter_mut().filter(|set| !elsewhere(set)) {
+        set.crates = Some(crates.iter().map(|k| k.name.clone()).collect());
+    }
+    let report = clippy::run(&root, &sets, Some(&repo::target_dir()?.join("one-unit-clippy"))).context("can't tell")?;
+
+    // The crates of the other workspaces, which this one's graph doesn't have.
+    let others: BTreeSet<&PathBuf> =
+        sets.iter().filter(|set| elsewhere(set)).filter_map(|set| report.crates.get(&set.name)).flatten().collect();
+    let theirs = |file: &Path| {
+        let holds = |dir: &&Path| others.contains(&dir.to_path_buf()) || dir.join("Cargo.toml").is_file();
+        file.ancestors().skip(1).find(holds).is_some_and(|dir| others.contains(&dir.to_path_buf()))
+    };
+    if crates.is_empty() && !change.files.iter().any(|f| theirs(f)) {
+        return Err(change.nothing());
+    }
+    let counts = format!("{} linted, {} passed before, {} the same as in an earlier set", report.linted, report.reused, report.same);
+    let which = if crates.is_empty() { "other workspaces".to_owned() } else { names(&crates) };
+    let what = format!(
+        "clippy --affected {base}: {which} in {} ({counts})",
+        if sets.len() == 1 { "1 set".to_owned() } else { format!("{} sets", sets.len()) }
+    );
+    if !report.failed.is_empty() {
+        return Ok((Verdict::Failed, format!("clippy --affected {base}: {}", report.failed.join(", "))));
+    }
+
+    let mut reasons = report.unknown.clone();
+    // Every member was asked for, by a key that holds the configuration.
+    let unchecked: Vec<&Path> = plan.unchecked().into_iter().filter(|f| !plan.workspace_wide.iter().any(|w| w == f)).collect();
+    let (covered, uncovered): (Vec<&Path>, Vec<&Path>) = unchecked.iter().partition(|f| theirs(f));
+    if !uncovered.is_empty() {
+        reasons.push(format!("{} changed and no set covers it", change.shown(&uncovered)));
+    }
+    let built = Built {
+        artifacts: report.messages.iter().filter_map(depinfo::artifact).collect(),
+        scripts: report.messages.iter().filter_map(depinfo::script).collect(),
+    };
+    let sources: Vec<PathBuf> = plan.sources.iter().chain(&change.readers.links).cloned().collect();
+    let mut unread = repo::unread(&workspace.root, &sources, &built.artifacts.iter().collect::<Vec<_>>());
+    unread.extend(covered.into_iter().filter(|f| f.extension().is_some_and(|e| e == "rs") && f.exists()).map(Path::to_owned));
+    unread.retain(|f| !report.read.contains(f) && !uncovered.contains(&f.as_path()));
+    if !unread.is_empty() && report.unknown.is_empty() {
+        reasons.push(format!("{} changed and no set compiled it", shown(&unread)));
+    }
+    let named: BTreeSet<PathBuf> = change.gone.named.iter().filter(|f| !uncovered.contains(&f.as_path())).cloned().collect();
+    if !named.is_empty() {
+        reasons.push(format!("{} {}", shown(&named), repo::GONE));
+    }
+    reasons.extend(change.unseen(&built, " in any set"));
+    let found = change.found_out(&built);
+    let nodes = &workspace.nodes;
+    let at = (0..nodes.len()).filter(|&i| found.contains(&nodes[i].krate)).collect();
+    let left = &(&affected::who_uses(nodes, &at) | &found) - &crates;
+    if !left.is_empty() {
+        reasons.push(format!("{} read a changed file, or may have, and {} wasn't linted", names(&found), names(&left)));
+    }
+    let known = |triple: &&String| **triple == workspace.host || platforms.contains(triple);
+    let foreign: Vec<&str> = report.targets.iter().filter(|t| !known(t)).map(String::as_str).collect();
+    if !foreign.is_empty() {
+        reasons
+            .push(format!("cargo builds for {}, where other crates can be dependents (name it as a set's `target`)", foreign.join(", ")));
+    }
+    if repo::changed_files(&change.top, &change.merge_base)? != change.files {
+        reasons.push("files were added to the change, or taken from it, while it was linted".to_owned());
+    }
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({what})", reasons.join("; "));
     Ok((Verdict::Passed, what))
 }

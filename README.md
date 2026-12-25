@@ -37,6 +37,7 @@ one-unit test rb-core stats::tests::a retry::tests::b   # several, in one proces
 cargo nextest list -T oneline | one-unit test -         # a list, one `unit name` a line
 one-unit test rb::e2e serves_http --range v1.2..main    # the commit that broke it
 one-unit clippy rb-core                                 # every target, warnings fail
+one-unit clippy --affected origin/main                  # what a change reaches, in every target and feature set
 one-unit doc rb-core                                    # broken links fail
 one-unit rustdoc origin/main                            # the doc lints of what a change reaches, nothing rendered
 one-unit feature rb-db postgres                         # one feature, no default features
@@ -445,7 +446,7 @@ narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, 
 a changed path, so any change is `Reach::Everything`.
 
 `one_unit::platforms::platforms(lock, crates, paths, source, on, against)` answers which crates can behave differently
-on one target than on another (`one_unit::cfg::AARCH64_MACOS` against `X86_64_LINUX`), with a reason each: a cfg in
+on one target than on another (`one_unit::cfg::AARCH64_MACOS` against `X86_64_LINUX`; `AARCH64_LINUX` and `X86_64_WINDOWS` are there too), with a reason each: a cfg in
 their own code that can differ, a target-specific dependency, a build script that reads the target, Objective-C,
 Swift or C that tests a platform macro, or a crate that uses one of those. It is a token scan, not a compiler, so it
 answers wider, never narrower: a file it can't place in the module tree counts. `source` gives
@@ -461,6 +462,79 @@ that calls into a differing module isn't chosen. It is meant for a platform's ex
 
 Take it with `default-features = false`: the library then depends on std alone. The `cli` feature, on by default, is
 the binary's.
+
+## Clippy in every set
+
+`one-unit clippy --affected <base>` lints the crates a change reaches, the ones [`affected`](#affected) would lint, in every target and
+feature set that the root `Cargo.toml` names:
+
+```toml
+[[workspace.metadata.one-unit.clippy.sets]]
+name = "linux"
+
+[[workspace.metadata.one-unit.clippy.sets]]
+name = "windows"
+target = "x86_64-pc-windows-msvc"        # needs `rustup target add`
+features = ["app/tray"]                  # as cargo takes them; the crates that have them are linted along
+no-default-features = true
+profile = "ci"
+cfg = ["no_sdk"]                         # --cfg names, for every unit
+env = { SDK_DIR = "none" }
+
+[[workspace.metadata.one-unit.clippy.sets]]
+name = "fuzz"
+workspace = "fuzz"                       # another workspace, below the root's directory
+```
+
+Only `name` is needed. Another key there is 125, so a misspelled one can't lint something else. The sets run in order, each as one
+`cargo clippy --all-targets --no-deps --keep-going -- -D warnings`, in one target directory. A failure doesn't stop the later sets,
+and each diagnostic says which crate and set it is from:
+
+```console
+   = one-unit: in crate `app`, set `windows` (x86_64-pc-windows-msvc, --no-default-features --features app/tray)
+...
+one-unit: FAILED: clippy --affected origin/main: app (set `windows`) (1.20 s)
+```
+
+A crate is linted once for all the sets where its inputs are the same, and not again while they stay so. Cargo's unit graph says what
+they are, without compiling: the features, profile and version of everything below the crate, its source and that of each path
+dependency, the toolchain, and the files and variables that configure cargo and clippy. In addition:
+
+- the target counts for a crate that may tell it: with a word such as `windows`, `unix`, `target_os`, `extern` or `c_long`
+  anywhere in its files (Markdown and `Cargo.toml` aside), a module of `std` that differs between systems (`fs`, `sync`, `path`,
+  ...), or a `[target.*]` table; or above a crate that does. A word in a comment is enough. A target that isn't 64-bit x86 or Arm shares
+  nothing;
+- the set's `cfg` and `env` count for a crate with one of their names in it, in the same way;
+- all of these count for a crate above a build script, a procedural macro or a package from a registry or git, which it doesn't
+  read. So a crate that uses `serde` is linted for every target.
+
+What passed is remembered in `one-unit-clippy` in the target directory, which `cargo clean` removes. A crate above a build script or
+procedural macro of the repository isn't remembered, as those can read anything, nor is one that read a file or a variable of the
+machine that its inputs don't hold (`include_str!("../../x")`). These are linted each time, which cargo answers from its cache when
+nothing changed.
+
+Every crate is asked for, and the ones whose inputs passed before are skipped, when a configuration file for the whole workspace
+changed (`clippy.toml`, `rust-toolchain.toml`, ...), or a `Cargo.toml` or `Cargo.lock` that could give another crate other features. So
+it is for all crates of a set with a `workspace`, since the root's graph doesn't have them.
+
+It is 125 when a set, its unit graph or the toolchain can't be read, when a target's standard library isn't installed, when rustflags are
+configured in a way that would lose a set's `cfg` (such as `RUSTFLAGS`), and when a changed file is one that no set covers or
+compiled, as with `affected`. `--ignore` and the [lists](#lists-in-cargotoml) apply.
+
+On tinkworks/waaagh at 00def72 with three sets (no features, `waaagh/postgres`, `waaagh/otel`), a cloud VM with 4 cores of a 2.1 GHz Xeon, 25 December
+2026, release build, everything built before, medians of 5 rounds, each with a new comment in `crates/waaagh-jobs/src/lib.rs`, which `waaagh` uses:
+
+| | Time |
+| --- | --- |
+| `one-unit clippy --affected HEAD` after the edit, 2 of 11 crates in 3 sets | 4.9 s |
+| `cargo clippy --workspace --all-targets`, with each set's features, after the edit | 3.8 s |
+| `one-unit clippy --affected HEAD` again, nothing to lint | 1.1 s |
+
+So it isn't faster than cargo where cargo's cache is warm and each set has other inputs, as here: reading what the inputs are takes about a
+second. It saves the crates that are the same in several sets, above all on several targets, where cargo lints each for each.
+
+A program can take the same as a library, `one_unit::clippy::run(root, sets, stamps)`, with `default-features = false` and the feature
+`clippy`. It adds `anyhow` and `serde_json`, and runs cargo.
 
 ## Rustdoc
 
@@ -527,6 +601,8 @@ bad usage.
 signal or clippy not installed after a step failed, a changed file that no step covers or nothing compiled, a wrong
 list in a `Cargo.toml`, and features at the merge base that can't be read (see above). A step that fails, including a
 changed crate that doesn't build, is 1.
+
+`clippy --affected` has its 125s [above](#clippy-in-every-set).
 
 `rustdoc` and `doc` add a crate that cargo documents nothing of, and `rustdoc` the reasons [above](#rustdoc).
 
