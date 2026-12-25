@@ -306,7 +306,7 @@ impl Ws {
         if *code == Some(0) {
             assert_eq!(planned, Some(0), "{}", at());
         } else if reasons.is_empty() {
-            let late = ["compile", "tests ran without it", "rerun-if-changed", "nothing runs the tests of", "filterset"];
+            let late = ["compile", "old expansion", "tests ran without it", "rerun-if-changed", "nothing runs the tests of", "filterset"];
             assert!(late.iter().any(|why| answer.contains(why)), "the plan could have said so: {}", at());
         }
         let Some((_, ran)) = answer.rsplit_once(": clippy") else { return };
@@ -1694,6 +1694,167 @@ fn affected_tests_who_opens_a_changed_or_deleted_file_when_it_runs() {
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(1), "{err}");
     assert!(last(&err).contains("test app, lone"), "{err}");
+}
+
+/// A test that opens the file by a path no single string has.
+#[cfg(unix)]
+#[test]
+fn affected_tests_who_puts_the_path_of_a_changed_file_together_or_lists_its_directory() {
+    use std::os::unix::fs::symlink;
+    let ws = Ws::new("in-parts");
+    ws.write("base/d/x.txt", "data\n");
+    ws.write("base/donn\u{e9}es.txt", "data\n");
+    ws.write("notes/README.md", "data\n");
+    ws.write("notes/LICENSE", "data\n");
+    ws.write(".gitignore", "*.log\nlinked\n");
+    let manifest = fs::read_to_string(ws.dir.join("lone/Cargo.toml")).unwrap();
+    let given = "readme = \"../base/../notes/README.md\"\nlicense-file = \"../notes/LICENSE\"\n";
+    ws.write("lone/Cargo.toml", &manifest.replace("license = \"MIT\"\n", given));
+    let dir = "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))";
+    let first = |dir: &str| format!("std::fs::read_dir({dir}).unwrap().next().unwrap().unwrap().path()");
+    for (path, file) in [
+        (format!("{dir}.join(\"..\").join(\"base/d/x.txt\")"), "base/d/x.txt"),
+        (format!("{dir}.parent().unwrap().join(\"base\").join(\"d\").join(\"x.txt\")"), "base/d/x.txt"),
+        (first("\"../base/d\""), "base/d/x.txt"),
+        (first(&format!("{dir}.join(\"..\").join(\"base\").join(\"d\")")), "base/d/x.txt"),
+        ("\"../base/donn\\u{e9}es.txt\"".to_owned(), "base/donn\u{e9}es.txt"),
+        ("env!(\"CARGO_PKG_README\")".to_owned(), "notes/README.md"),
+        ("env!(\"CARGO_PKG_LICENSE_FILE\")".to_owned(), "notes/LICENSE"),
+        // Through a link to a directory, which git ignores.
+        ("\"linked/x.txt\"".to_owned(), "base/d/x.txt"),
+    ] {
+        ws.write("lone/src/lib.rs", &format!("#[test]\nfn same() {{\n    assert_eq!(std::fs::read({path}).unwrap(), b\"data\\n\");\n}}\n"));
+        ws.commit(&path);
+        if !ws.dir.join("lone/linked").exists() {
+            symlink("../base/d", ws.dir.join("lone/linked")).unwrap();
+        }
+        ws.write(file, "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(1), "{path}: {err}");
+        assert!(last(&err).contains("lone"), "{path}: {err}");
+        ws.reset();
+    }
+}
+
+/// A procedural macro reads a file while it expands, and cargo expands it again only when rustc was told of the file.
+#[test]
+fn affected_cant_tell_when_a_procedural_macro_is_handed_a_changed_file_and_doesnt_tell_rustc() {
+    let ws = Ws::new("expanded");
+    ws.write("Cargo.toml", "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"mac\"]\nresolver = \"3\"\n");
+    let mac = "[package]\nname = \"mac\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n";
+    ws.write("mac/Cargo.toml", mac);
+    let manifest = fs::read_to_string(ws.dir.join("lone/Cargo.toml")).unwrap();
+    ws.write("lone/Cargo.toml", &format!("{manifest}mac = {{ path = \"../mac\" }}\n"));
+    ws.write("lone/src/lib.rs", "#[test]\nfn same() {\n    assert_eq!(mac::embed!(\"../base/data.txt\"), \"data\\n\");\n}\n");
+    ws.write("base/data.txt", "data\n");
+    let embed = |made: &str| {
+        format!(
+            "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn embed(input: TokenStream) -> TokenStream {{\n    \
+             let path = format!(\"{{}}/{{}}\", std::env::var(\"CARGO_MANIFEST_DIR\").unwrap(), input.to_string().trim_matches('\"'));\n    \
+             let text = std::fs::read_to_string(&path).unwrap();\n    format!({made}).parse().unwrap()\n}}\n"
+        )
+    };
+    for (made, code) in [("\"{text:?}\"", 125), ("\"{{{{ const _: &str = include_str!({path:?}); {text:?} }}}}\"", 1)] {
+        ws.write("mac/src/lib.rs", &embed(made));
+        ws.lock();
+        ws.commit(made);
+        // Cargo expands it once.
+        ws.write("lone/README.md", "lone\n");
+        let (found, err) = ws.affected(&["main"]);
+        assert_eq!(found, Some(0), "{made}: {err}");
+        ws.reset();
+        ws.write("base/data.txt", "other\n");
+        let (found, err) = ws.affected(&["main"]);
+        assert_eq!(found, Some(code), "{made}: {err}");
+        assert_eq!(last(&err).contains("lone hands it to a macro that didn't tell rustc of it"), code == 125, "{made}: {err}");
+        ws.reset();
+    }
+}
+
+/// A file that another platform's build of a crate takes, and this one's of another: as code under a `cfg` in a file that
+/// is compiled, it is no reason to say "can't tell".
+#[test]
+fn affected_passes_a_changed_file_that_a_crate_takes_on_another_platform_only() {
+    let ws = Ws::new("other-platform");
+    ws.write("base/src/gen.rs", "");
+    for (attributes, code) in [
+        ("#[cfg(windows)]\n#[path = \"../../base/src/gen.rs\"]", 0),
+        ("#[cfg_attr(windows, path = \"../../base/src/gen.rs\")]\n#[cfg(windows)]", 0),
+        ("#[cfg(feature = \"x\")]\n#[path = \"../../base/src/gen.rs\"]", 125),
+    ] {
+        ws.write("base/src/lib.rs", "pub mod r#gen;\n\npub fn answer() -> u32 {\n    42\n}\n");
+        ws.write("lone/Cargo.toml", "[package]\nname = \"lone\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\nx = []\n");
+        ws.write("lone/src/lib.rs", &format!("{attributes}\npub mod taken;\n"));
+        ws.lock();
+        ws.commit(attributes);
+        ws.write("base/src/gen.rs", "pub fn more() {}\n");
+        let (found, err) = ws.affected(&["main"]);
+        assert_eq!(found, Some(code), "{attributes}: {err}");
+        ws.reset();
+        // The build for that platform is broken without it.
+        fs::remove_file(ws.dir.join("base/src/gen.rs")).unwrap();
+        ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    42\n}\n");
+        let (found, err) = ws.affected(&["main"]);
+        assert_eq!(found, Some(125), "{attributes}: {err}");
+        ws.reset();
+    }
+}
+
+/// Cargo watches the files that it would put in the package for a script that prints no `rerun-if-` line: none of a package
+/// below it, nor what the manifest leaves out.
+#[test]
+fn affected_cant_tell_when_cargo_doesnt_watch_a_file_below_the_package_for_its_build_script() {
+    let ws = Ws::new("root-unwatched");
+    let root = |rest: &str| {
+        format!(
+            "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"2024\"\n{rest}\n[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\n"
+        )
+    };
+    ws.write("src/lib.rs", "");
+    ws.write("base/data.txt", "data\n");
+    let script = "fn main() {\n    assert_eq!(std::fs::read(\"base/data.txt\").unwrap(), b\"data\\n\");\n}\n";
+    ws.write("build.rs", script);
+    for rest in ["", "exclude = [\"base\"]\n"] {
+        ws.write("Cargo.toml", &root(rest));
+        ws.lock();
+        ws.commit(&format!("root {rest}"));
+        // Cargo runs the script once.
+        ws.write("base/README.md", "base\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(0), "{rest}: {err}");
+        ws.reset();
+        ws.write("base/data.txt", "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(125), "{rest}: {err}");
+        assert!(last(&err).contains("base/data.txt changed and the build script of root names it without"), "{rest}: {err}");
+        ws.reset();
+    }
+}
+
+/// What a build script printed is gone, so nobody knows whether cargo ran it again for the file that it names.
+#[cfg(unix)]
+#[test]
+fn affected_cant_tell_when_what_a_build_script_printed_cant_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new("printed-gone");
+    ws.write("base/data.txt", "data\n");
+    let script = "fn main() {\n    println!(\"cargo::rerun-if-changed=../base/data.txt\");\n    \
+                  assert!(std::fs::exists(\"../base/data.txt\").unwrap());\n}\n";
+    ws.write("lone/build.rs", script);
+    ws.commit("script");
+    ws.write("base/data.txt", "other\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let shim = ws.root.join("cargo");
+    let gone = "\\( -name stdout -o -name output \\) -type f -delete";
+    let text =
+        format!("#!/bin/sh\n\"{cargo}\" \"$@\"\ns=$?\nif [ \"$1\" = clippy ]; then find '{}' {gone}; fi\nexit $s\n", ws.target.display());
+    fs::write(&shim, text).unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, err) = ws.affected_with(".", &["main"], &[("CARGO", shim.to_str().unwrap())]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("base/data.txt changed and the build script of lone names it without"), "{err}");
 }
 
 /// A package at the root has its members below its own directory, so nothing in it goes up to their files.

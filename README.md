@@ -291,7 +291,7 @@ A changed file that no step covers is never a pass. If the steps pass and one of
   the build script of a crate that cargo didn't load when its manifest spells `build` in a rarer way (in an inline `package`
   table, or with an escape).
 - a file of another crate that an include, a `#[path]` or a manifest names, when rustc didn't read it for that crate (not when a
-  macro is handed the path or puts it together); or that a build script names without telling cargo to watch it. See
+  macro of its own is handed the path, or one puts it together); or that a build script names without telling cargo to watch it. See
   [Files of another crate](#files-of-another-crate).
 - a file in a path crate outside the workspace: a member is checked through it, but nothing runs its tests.
 - a file in a crate cargo didn't load, inside a member's directory: an excluded `fuzz/`, a test fixture, a path
@@ -374,7 +374,13 @@ users are linted, also one below a path that `--ignore` names, as that is about 
 
 - a string that leads to the file from the directory of the source file or of its package, whoever reads it: `include!`,
   `include_str!`, `include_bytes!`, `#[path]`, a macro, a test that opens it. In `format!("{dir}/../x")` the variable is taken for
-  the package's directory. Of a proc macro's file, cargo may still have the old expansion, and passes;
+  the package's directory;
+- code that goes up (a string with `..`, `parent()`, `ancestors()` or `pop()`) and has each part of the path in its strings, from
+  the directory that the file and the package are both in: `dir.join("..").join("a").join("x.txt")`;
+- code that lists directories (`read_dir`, `WalkDir`, `WalkBuilder`, `glob` or `globwalk`) and names one above the file: in a string
+  (`"../a"`), in the call with only `..`s (`read_dir("..")`), or where it goes up, by the name of the directory that both are in or
+  of the next one (`top.join("a")`);
+- `CARGO_PKG_README` or `CARGO_PKG_LICENSE_FILE` in a string of its own files, when its manifest gives that file;
 - a `path` or `build` in its `Cargo.toml`, or a symlink, that leads to it. A symlink beside its `Cargo.toml` to a license, notice,
   readme or changelog, by its name (with no extension, `.md` or `.txt`), counts only when a string names it;
 - a `#[path]`, `include!`, manifest or symlink to a Rust file that reads the changed one in turn;
@@ -393,12 +399,24 @@ below the package if the script prints no `rerun-if-` line), or when that can't 
 - one whose build script goes up to a path that it puts together (`..`, `parent()`, `ancestors()` or `pop()`), or has the file
   below its package's directory, as a package at the root has.
 
-Not seen: a test that puts the path together (`dir.join("..").join("a/x")`), lists a directory, or gets the path of its readme or
-license from cargo (`CARGO_PKG_README`); a string in a Rust file that a crate at another depth takes, read from that crate's
+A crate that hands the path to a macro which may be a procedural one (`embed!("../a/x.txt")`, not `embed!(read("../a/x.txt"))`) is
+125 when rustc wasn't told of the file: cargo may still have the old expansion. Only in a crate that uses a procedural macro,
+itself or through another one, and not for a macro of the standard library or of the same file.
+
+A `#[path]` under a `cfg` that is off on every platform of the build (`#[cfg(windows)]` on Linux) is no reason for 125 when some
+crate compiles the file. For a deleted file it is one.
+
+A build script that prints no `rerun-if-` line and names a file of another package below its own is 125. So is one whose manifest
+has an `include` or `exclude`. Cargo doesn't watch such files for it, and may not have run it again.
+
+Not seen: a path that a test reads from a data file or the environment, or gets from another crate, as from a function that returns
+the top directory; one with a part that no string has as it is (`format!("{name}.txt")`, `with_extension`); a directory that is
+listed from a path with only `..`s, when that is put in a variable first, or from `parent()` alone; a readme or license that a file
+of another crate asks cargo for; a string in a Rust file that a crate at another depth takes, read from that crate's
 directory; a build script that gets the path from the environment or another program, or from a function in another crate that
 puts it together. Nor one that watches nothing and gets a part of the name, or its directory's name, from anywhere but its own
 strings, where cargo has an old run of it: name the file in the crate's `reads`. Of the symlinks, not one that leads out of the
-repository, nor one that git ignores unless its name ends in `.rs`.
+repository, nor one in a directory that git ignores whole unless its name ends in `.rs`.
 When more than 10,000 paths lead to a changed file through symlinks, the answer is 125.
 
 ### Lists in Cargo.toml

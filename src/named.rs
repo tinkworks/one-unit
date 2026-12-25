@@ -8,7 +8,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::platforms::{self, Uses, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space};
+use crate::cfg::{self, Cfg, Target};
+use crate::platforms::{
+    self, MacroTokens, Uses, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space,
+};
 
 /// How a path is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +47,10 @@ struct Written {
     absolute: bool,
     how: How,
     from: From,
+    /// The `cfg`s that a `#[path]` is under, as far as they are read: without one of them it reads nothing.
+    under: Vec<Cfg>,
+    /// A macro that may be a procedural one is handed it.
+    handed: bool,
 }
 
 /// A path that an include puts together and that can't be read here.
@@ -70,7 +77,21 @@ pub struct Named {
     chars: BTreeSet<String>,
     /// A macro has an `include!` whose path can't be read: any string here may be it.
     any_code: bool,
+    /// The parts of each string that can be a path.
+    parts: BTreeSet<String>,
+    /// How far up the strings go that have only `..`s, and whether one is in the brackets of a call that lists a directory.
+    ups: BTreeSet<(usize, bool)>,
+    /// It lists directories.
+    lists: bool,
+    /// The variables of [`GIVEN`] that it names.
+    given: BTreeSet<&'static str>,
 }
+
+/// The variables in which cargo gives a crate the path of a file that its manifest names.
+pub const GIVEN: [&str; 2] = ["CARGO_PKG_README", "CARGO_PKG_LICENSE_FILE"];
+
+/// What code that lists a directory has in it.
+pub const LISTS: [&str; 5] = ["read_dir", "WalkDir", "WalkBuilder", "glob", "globwalk"];
 
 /// Where a file is, `/` between the parts: its directory and its package's.
 #[derive(Clone, Copy, Debug)]
@@ -101,11 +122,31 @@ pub struct Targets {
     dirs: BTreeMap<Vec<String>, usize>,
     /// Those of `files` that are a directory, or a symlink to one: a path can go through it.
     whole: Vec<usize>,
+    /// What rustc builds for. None if that isn't known.
+    built_for: Vec<Target<'static>>,
+    /// How many parts the path of the repository has.
+    top: usize,
 }
 
 impl Targets {
     pub fn new(blind: bool) -> Targets {
         Targets { blind, ..Targets::default() }
+    }
+
+    /// In the repository at `top`: a string that says only the name of that directory, or of one above it, says nothing.
+    #[must_use]
+    pub fn inside(mut self, top: &str) -> Targets {
+        self.top = parts(top, self.blind).len();
+        self
+    }
+
+    /// For a build for these triples alone: a `#[path]` under a `cfg` that none of them has doesn't compile a file.
+    #[must_use]
+    pub fn built_for<'a>(mut self, triples: impl IntoIterator<Item = &'a str>) -> Targets {
+        let known = [cfg::AARCH64_MACOS, cfg::X86_64_LINUX, cfg::AARCH64_LINUX, cfg::X86_64_WINDOWS];
+        let target = |triple: &str| known.into_iter().find(|t| t.triple == triple);
+        self.built_for = triples.into_iter().map(target).collect::<Option<_>>().unwrap_or_default();
+        self
     }
 
     /// Adds a file. `compiled`: only who compiles it matters, as it didn't change itself and reads one that did. `package` is
@@ -418,14 +459,42 @@ impl Named {
         named.climbs = ["parent", "ancestors", "pop"].into_iter().any(calls);
 
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
-        for &quote in text.quotes.iter().filter(|q| !read.contains(&q.0)) {
+        let lists: Vec<usize> = LISTS.iter().flat_map(|name| platforms::words(code, name).into_iter().map(|at| at + name.len())).collect();
+        named.lists = !lists.is_empty();
+        // The brackets of each, also of `WalkDir::new(...)`.
+        let listing = lists.into_iter().filter_map(|end| {
+            let after = skip_space(code, end);
+            let open = if code[after..].starts_with(b"::") { after + 2 + ident(code, after + 2).len() } else { after };
+            Some((open, text.shut(open)?))
+        });
+        let mut listing: Vec<(usize, usize)> = listing.collect();
+        listing.sort_unstable();
+        // Each with the furthest end so far, so that the last one before a string tells whether any is around it.
+        let mut furthest = 0;
+        for (_, shut) in &mut listing {
+            furthest = furthest.max(*shut);
+            *shut = furthest;
+        }
+        let macros = own_macros(code);
+        for (&quote, call) in text.quotes.iter().zip(text.calls()) {
             let string = text.string(quote);
+            named.given.extend(GIVEN.iter().filter(|name| **name == string));
+            if read.contains(&quote.0) {
+                continue;
+            }
+            let first = named.written.len();
             // Rust that a build script writes, with a path that goes up.
             named.climbs |= string.contains('\n') && string.contains("../");
             if attributes.contains(&quote.0) {
                 named.write(&string, How::Module, if in_rules(quote.0) { From::Anywhere } else { From::File });
             } else if !string.contains('\n') && string.len() < 4096 {
                 named.ends.insert(platforms::last(&string).to_owned());
+                let (up, tail) = walk(&string);
+                named.parts.extend(string.split(['/', '\\']).filter(|p| !matches!(*p, "" | "." | "..")).map(str::to_owned));
+                if up > 0 && tail.is_empty() {
+                    let before = listing.partition_point(|&(open, _)| open < quote.0);
+                    named.ups.insert((up, before.checked_sub(1).is_some_and(|last| quote.0 < listing[last].1)));
+                }
                 // Also the path in `cargo::rerun-if-changed=../x`.
                 for path in [Some(&*string), string.rsplit_once('=').map(|(_, path)| path)].into_iter().flatten() {
                     let ups = path.split(['/', '\\']).any(|part| part == "..");
@@ -435,6 +504,14 @@ impl Named {
                         Some((_, rest)) => named.write(rest, How::Text, From::Package),
                         None => named.write(path, How::Text, From::Either),
                     }
+                }
+            }
+            if named.written.len() > first {
+                let is_path = attributes.contains(&quote.0);
+                let under = if is_path { text.under(&tokens, quote.0) } else { Vec::new() };
+                let handed = !is_path && text.handed(&tokens, &macros, quote.0, call);
+                for written in &mut named.written[first..] {
+                    (written.under, written.handed) = (under.clone(), handed);
                 }
             }
         }
@@ -469,7 +546,15 @@ impl Named {
             self.built.push(Built { end: Some(path.to_owned()), elsewhere: from == From::Anywhere });
         }
         if !tail.is_empty() || how == How::Module {
-            self.written.push(Written { up, tail, absolute: path.starts_with('/') && from != From::Package, how, from });
+            self.written.push(Written {
+                up,
+                tail,
+                absolute: path.starts_with('/') && from != From::Package,
+                how,
+                from,
+                under: Vec::new(),
+                handed: false,
+            });
         }
     }
 
@@ -487,7 +572,8 @@ impl Named {
             for &i in tail.last().and_then(|name| targets.by_name.get(name)).into_iter().flatten() {
                 let (path, only_compiled) = &targets.files[i];
                 if (compiles || !only_compiled) && path.ends_with(&tail) && w.starts(&path[..path.len() - tail.len()], &dir, &package) {
-                    add(i, if w.how == How::Text || w.from == From::Anywhere { Leads::Text } else { Leads::Compiles });
+                    let runs = w.how == How::Text || w.from == From::Anywhere || w.is_off(&targets.built_for);
+                    add(i, if runs { Leads::Text } else { Leads::Compiles });
                 }
             }
             for (i, _) in targets.through(&tail).filter(|(_, start)| w.starts(start, &dir, &package)) {
@@ -506,6 +592,16 @@ impl Named {
                 }
             }
         }
+        let parts: BTreeSet<String> = self.parts.iter().map(|p| fold(p, targets.blind)).collect();
+        let listed = self.listed(&dir, &package, targets.blind);
+        for (i, (path, only_compiled)) in targets.files.iter().enumerate() {
+            let below =
+                |end: usize| listed.get(&path[..end]).is_some_and(|all| *all || (end + 1 < path.len() && parts.contains(&path[end])));
+            let lists = || self.lists && ((1..path.len()).any(below) || self.lists_part(path, &package, &parts, targets.top));
+            if !only_compiled && (self.joins(path, &package, &parts) || lists()) {
+                add(i, Leads::Text);
+            }
+        }
         for built in &self.built {
             let leads = Leads::May { elsewhere: built.elsewhere };
             for (i, (path, _)) in targets.files.iter().enumerate() {
@@ -515,6 +611,51 @@ impl Named {
             }
         }
         found
+    }
+
+    /// Whether it goes up from a directory, and not only in the path of an include.
+    fn leaves(&self) -> bool {
+        self.climbs || self.written.iter().any(|w| w.how == How::Text && w.up > 0)
+    }
+
+    /// Whether it can put `path` together from whole parts, as in `dir.join("..").join("a").join("x.txt")`: it goes up, and
+    /// names each part from the directory that the file and its own `package` are in. `parts` are the ones it names.
+    fn joins(&self, path: &[String], package: &[String], parts: &BTreeSet<String>) -> bool {
+        let rest = &path[shared(path, package)..];
+        !rest.is_empty() && rest.iter().all(|part| parts.contains(part)) && self.leaves()
+    }
+
+    /// The directories that a string names, for code that lists them. One that only goes up is mostly where a longer path starts
+    /// (`false`): then the next part has to be named too, but not in the call that lists.
+    fn listed(&self, dir: &[String], package: &[String], blind: bool) -> BTreeMap<Vec<String>, bool> {
+        let ups = self.ups.iter().map(|&(up, all)| (up, Vec::new(), all));
+        let texts = self.written.iter().filter(|w| w.how == How::Text);
+        let named = texts.map(|w| (w.up, w.tail.iter().map(|p| fold(p, blind)).collect(), true));
+        let mut listed = BTreeMap::new();
+        for (up, tail, all) in ups.chain(named).filter(|_| self.lists) {
+            for base in [dir, package].into_iter().filter_map(|base| above(base, up)) {
+                *listed.entry([base, &tail[..]].concat()).or_default() |= all;
+            }
+        }
+        listed
+    }
+
+    /// Whether it goes up and names, of the directories that `path` is in, the one that its own `package` is in too or the next.
+    fn lists_part(&self, path: &[String], package: &[String], parts: &BTreeSet<String>, top: usize) -> bool {
+        let at = shared(path, package);
+        let named = |i: usize| i >= top && i + 1 < path.len() && parts.contains(&path[i]);
+        (named(at) || at.checked_sub(1).is_some_and(named)) && self.leaves()
+    }
+
+    /// Whether it names this variable of [`GIVEN`].
+    pub fn asks(&self, variable: &str) -> bool {
+        self.given.contains(variable)
+    }
+
+    /// Those of `targets` whose path a macro is handed that may be a procedural one: it can read the file and not tell rustc.
+    pub fn handed(&self, place: Place<'_>, targets: &Targets) -> BTreeSet<usize> {
+        let written = self.written.iter().filter(|w| w.handed).cloned().collect();
+        Named { written, ..Named::default() }.leads(place, targets).into_keys().filter(|&i| targets.changed(i)).collect()
     }
 
     /// Whether it can go up from a directory to a path that it puts together. A build script may then read any file.
@@ -610,7 +751,160 @@ pub struct ScriptRead {
     pub path: String,
 }
 
+/// How many parts two paths have in common at their start.
+fn shared(a: &[String], b: &[String]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+/// The names of the macros that a file defines with `macro_rules!`.
+fn own_macros(code: &[u8]) -> BTreeSet<String> {
+    let name = |at: usize| {
+        let bang = skip_space(code, at + "macro_rules".len());
+        (code.get(bang) == Some(&b'!')).then(|| mod_name(code, skip_space(code, bang + 1)).0.to_owned())
+    };
+    platforms::words(code, "macro_rules").into_iter().filter_map(name).collect()
+}
+
+/// The macros of the standard library that take a string, and the attributes that rustc reads itself.
+const PLAIN: &[&str] = &[
+    "allow",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "cfg_attr",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "deny",
+    "deprecated",
+    "derive",
+    "doc",
+    "env",
+    "eprint",
+    "eprintln",
+    "expect",
+    "export_name",
+    "forbid",
+    "format",
+    "format_args",
+    "ignore",
+    "include",
+    "include_bytes",
+    "include_str",
+    "link",
+    "link_section",
+    "matches",
+    "must_use",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "should_panic",
+    "stringify",
+    "thread_local",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "warn",
+    "write",
+    "writeln",
+];
+
+/// Whether this byte can be in a name.
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// Attributes of one item that are looked at on each side of a `#[path]`.
+const MAX_ATTRIBUTES: usize = 32;
+
+impl Text {
+    /// The `cfg`s that decide about the attribute with the string at `quote`, as far as they can be read: its own `cfg_attr`, and
+    /// each `#[cfg]` next to it on the same item.
+    fn under(&self, tokens: &MacroTokens, quote: usize) -> Vec<Cfg> {
+        let is_attribute = |open: usize| self.code[open] == b'[' && self.code[..open].trim_ascii_end().ends_with(b"#");
+        let Some(own) = tokens.around(quote).find(|t| is_attribute(t.open)) else { return Vec::new() };
+        // The first argument of `name(...)`, when that is what the attribute at `open` is.
+        let argument = |open: usize, name: &str| {
+            let at = skip_space(&self.code, open + 1);
+            let from = skip_space(&self.code, at + name.len());
+            let to = self.shut(from).filter(|_| ident(&self.code, at) == name && self.code[from] == b'(')?;
+            let mut end = from + 1;
+            while end < to - 1 && self.code[end] != b',' {
+                end = self.shut(end).unwrap_or(end + 1);
+            }
+            cfg::parse(std::str::from_utf8(&self.clean[from + 1..end]).ok()?)
+        };
+        let mut under = Vec::from_iter(argument(own.open, "cfg_attr"));
+        let mut open = own.open;
+        for _ in 0..MAX_ATTRIBUTES {
+            let before = self.code[..open].trim_ascii_end().strip_suffix(b"#").unwrap_or_default().trim_ascii_end().len();
+            let Some(last) = before.checked_sub(1).filter(|&last| self.code[last] == b']') else { break };
+            let Some(other) = tokens.around(last).find(|t| t.shut == before && is_attribute(t.open)) else { break };
+            under.extend(argument(other.open, "cfg"));
+            open = other.open;
+        }
+        let mut shut = own.shut;
+        for _ in 0..MAX_ATTRIBUTES {
+            let mark = skip_space(&self.code, shut);
+            let next =
+                tokens.opened(skip_space(&self.code, mark + 1)).filter(|t| self.code.get(mark) == Some(&b'#') && is_attribute(t.open));
+            let Some(other) = next else { break };
+            under.extend(argument(other.open, "cfg"));
+            shut = other.shut;
+        }
+        under
+    }
+
+    /// Whether a macro that may be a procedural one is handed the string at `quote`: in its brackets, and not as an argument of a
+    /// call there, which opens the file when it runs. `own` are the macros that this file defines, `call` is the nearest call.
+    fn handed(&self, tokens: &MacroTokens, own: &BTreeSet<String>, quote: usize, call: Option<usize>) -> bool {
+        let code = &self.code[..];
+        let Some(nearest) = tokens.around(quote).next().filter(|t| !t.rules) else { return false };
+        let before = code[..nearest.open].trim_ascii_end();
+        if before.ends_with(b"#") || before.ends_with(b"#!") {
+            return !PLAIN.contains(&ident(code, skip_space(code, nearest.open + 1)));
+        }
+        // What is before the `!`.
+        let before = before.strip_suffix(b"!").unwrap_or(before).trim_ascii_end();
+        let name = std::str::from_utf8(&before[before.iter().rposition(|&b| !is_word(b)).map_or(0, |p| p + 1)..]).unwrap_or("");
+        if PLAIN.contains(&name) || own.contains(name) {
+            return false;
+        }
+        call.is_none_or(|call| call < nearest.open)
+    }
+
+    /// For each string, where the nearest call around it opens: a `(` right after a name.
+    fn calls(&self) -> Vec<Option<usize>> {
+        let mut calls = Vec::with_capacity(self.quotes.len());
+        let mut around: Vec<Option<usize>> = Vec::new();
+        let mut last = None;
+        for (at, &b) in self.code.iter().enumerate() {
+            let outer = around.last().copied().flatten();
+            match b {
+                b'(' if last.is_some_and(is_word) => around.push(Some(at)),
+                b'(' | b'[' | b'{' => around.push(outer),
+                b')' | b']' | b'}' => drop(around.pop()),
+                b'"' if self.quotes.get(calls.len()).is_some_and(|q| q.0 == at) => calls.push(outer),
+                _ => {}
+            }
+            last = if b.is_ascii_whitespace() { last } else { Some(b) };
+        }
+        calls
+    }
+}
+
 impl Written {
+    /// Whether a `cfg` leaves it out of a build for each of these, and there is one.
+    fn is_off(&self, built_for: &[Target<'_>]) -> bool {
+        !built_for.is_empty() && built_for.iter().all(|target| self.under.iter().any(|cfg| cfg.off(target)))
+    }
+
     /// Whether this path, without its last parts, can stand for `start`.
     fn starts(&self, start: &[String], dir: &[String], package: &[String]) -> bool {
         let file = || match self.how {
@@ -684,6 +978,97 @@ mod tests {
     }
 
     #[test]
+    fn a_path_in_parts_or_below_a_listed_directory_leads_to_the_file() {
+        let text = Some(Leads::Text);
+        for (code, file, answer) in [
+            ("fn a() { read(dir.join(\"..\").join(\"a/x.txt\")); }", "a/x.txt", text),
+            ("fn a() { read(dir.join(\"..\").join(\"a\").join(\"x.txt\")); }", "a/x.txt", text),
+            ("fn a() { read(dir.join(\"../a\").join(\"x.txt\")); }", "a/x.txt", text),
+            ("fn a() { read(dir.parent().unwrap().join(\"a\").join(\"x.txt\")); }", "a/x.txt", text),
+            ("fn a() { read(dir.join(\"a\").join(\"x.txt\")); }", "a/x.txt", None),
+            ("fn a() { read(dir.join(\"..\").join(\"c\").join(\"x.txt\")); }", "a/x.txt", None),
+            ("fn a() { read(dir.join(\"..\").join(\"a\").join(\"y.txt\")); }", "a/x.txt", None),
+            // What an include reads says nothing of where a test goes.
+            ("const A: &str = include_str!(\"../y.txt\"); fn a() { read(dir.join(\"a/x.txt\")); }", "a/x.txt", None),
+            ("fn a() { read_dir(\"../a\"); }", "a/d/x.txt", text),
+            ("fn a() { read_dir(dir.join(\"..\")); }", "a/d/x.txt", text),
+            ("fn a() { WalkDir::new(dir.parent().unwrap().join(\"a\")); }", "a/d/x.txt", text),
+            ("fn a() { read_dir(dir.parent().unwrap().parent().unwrap().join(\"w\")); }", "a/x.txt", text),
+            ("fn a() { WalkDir::new(\"..\"); }", "a/d/x.txt", text),
+            // Where a longer path starts.
+            ("fn a() { let top = dir.join(\"..\"); read_dir(top.join(\"a\")); }", "a/d/x.txt", text),
+            ("fn a() { let top = dir.join(\"..\"); read_dir(top.join(\"c\")); }", "a/d/x.txt", None),
+            ("fn a() { read_dir(\"../c\"); }", "a/d/x.txt", None),
+            ("fn a() { read_dir(\"d\"); }", "a/d/x.txt", None),
+            ("fn a() { create_dir(\"../a\"); }", "a/d/x.txt", None),
+            ("fn a() { read(\"../a/donn\\u{e9}es.txt\"); }", "a/donn\u{e9}es.txt", text),
+            ("fn a() { read(\"../a/\\\n    x.txt\"); }", "a/x.txt", text),
+        ] {
+            assert_eq!(leads(code, file), answer, "{code}");
+        }
+        // The name of the checkout says nothing.
+        let mut targets = Targets::new(false).inside("/w");
+        targets.add("/w/a/x.txt", "/w/a", false);
+        let named = Named::of("fn a() { read_dir(dir.parent().unwrap().join(\"w\")); }");
+        assert_eq!(named.leads(Place { dir: "/w/b/src", package: "/w/b" }, &targets).len(), 0);
+        let blind = |text: &str| leads_from("/w/b/src", text, "a/D/x.txt", true);
+        assert_eq!(blind("fn a() { read_dir(\"../A/d\"); }"), text);
+        assert_eq!(blind("fn a() { read(dir.join(\"..\").join(\"A\").join(\"d\").join(\"X.txt\")); }"), text);
+    }
+
+    #[test]
+    fn a_macro_that_may_be_a_procedural_one_is_handed_a_path() {
+        for (text, handed) in [
+            ("const A: &str = embed!(\"../a/x.txt\");", true),
+            ("const A: &str = m::embed! { file: [\"../a/x.txt\"] };", true),
+            ("#[m::cases(\"../a/x.txt\")] fn a() {}", true),
+            // A call, which reads it when it runs.
+            ("m::cases! { fn a() { read(\"../a/x.txt\"); } }", false),
+            ("fn a() { assert_eq!(read(\"../a/x.txt\"), \"\"); }", false),
+            ("fn a() { std::format!(\"../a/x.txt\"); }", false),
+            ("fn a() { read(\"../a/x.txt\"); }", false),
+            ("macro_rules! embed { ($p:literal) => { read($p) }; } fn a() { embed!(\"../a/x.txt\"); }", false),
+            ("const A: &str = embed!(\"../c/x.txt\");", false),
+        ] {
+            let mut targets = Targets::new(false);
+            targets.add("/w/a/x.txt", "/w/a", false);
+            let found = Named::of(text).handed(Place { dir: "/w/b/src", package: "/w/b" }, &targets);
+            assert_eq!(found.contains(&0), handed, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_path_attribute_for_another_platform_compiles_nothing() {
+        const LINUX: &str = "x86_64-unknown-linux-gnu";
+        let on = |text: &str, triples: &[&str]| {
+            let mut targets = Targets::new(false).built_for(triples.iter().copied());
+            targets.add("/w/a/src/m.rs", "/w/a", false);
+            Named::of(text).leads(Place { dir: "/w/b/src", package: "/w/b" }, &targets).get(&0).copied()
+        };
+        let path = "path = \"../../a/src/m.rs\"";
+        for (text, off) in [
+            (format!("#[cfg(windows)] #[{path}] mod m;"), true),
+            (format!("#[{path}] #[allow(dead_code)] #[cfg(target_os = \"macos\")] mod m;"), true),
+            (format!("#[cfg_attr(windows, {path})] mod m;"), true),
+            (format!("#[cfg_attr(all(windows, feature = \"x\"), allow(a), {path})] mod m;"), true),
+            (format!("#[cfg(unix)] #[{path}] mod m;"), false),
+            (format!("#[{path}] mod m;"), false),
+            // Only the build knows.
+            (format!("#[cfg(feature = \"x\")] #[{path}] mod m;"), false),
+            (format!("#[cfg(any(windows, feature = \"x\"))] #[{path}] mod m;"), false),
+            // Of another item.
+            (format!("#[cfg(windows)] mod w; #[{path}] mod m;"), false),
+            (format!("#[{path}] mod m; #[cfg(windows)] mod w;"), false),
+        ] {
+            assert_eq!(on(&text, &[LINUX]), Some(if off { Leads::Text } else { Leads::Compiles }), "{text}");
+            assert_eq!(on(&text, &[]), Some(Leads::Compiles), "{text}");
+            assert_eq!(on(&text, &[LINUX, "riscv64gc-unknown-linux-gnu"]), Some(Leads::Compiles), "{text}");
+        }
+        let windows = format!("#[cfg(windows)] #[{path}] mod m;");
+        assert_eq!(on(&windows, &[LINUX, "x86_64-pc-windows-msvc"]), Some(Leads::Compiles));
+    }
+
+    #[test]
     fn an_include_that_cant_be_read_may_lead_to_any_file_it_can_end_in() {
         let may = |elsewhere| Some(Leads::May { elsewhere });
         for (text, answer) in [
@@ -700,7 +1085,9 @@ mod tests {
             ("macro_rules! m { () => { include_str!(\"x.txt\") }; }", Some(Leads::Text)),
             ("use std::include_str as inc;", may(false)),
             ("pub use std::include_str as inc;", may(true)),
-            ("const A: &str = call!(include_str, concat!(\"../../a/\", \"x.txt\"));", may(false)),
+            // Its parts are there, also for a test.
+            ("const A: &str = call!(include_str, concat!(\"../../a/\", \"x.txt\"));", Some(Leads::Text)),
+            ("const A: &str = call!(include_str, concat!(\"../../a/\", at!()));", may(false)),
             ("const A: &str = call!(include_str, \"../../a/x.txt\");", Some(Leads::Text)),
             ("macro_rules! concat { ($a:expr, $b:expr) => { $a }; } const A: &str = include_str!(concat!(\"q\", \"y\"));", may(false)),
             ("struct S { include: bool }", None),

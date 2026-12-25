@@ -1242,6 +1242,11 @@ impl MacroTokens {
         let last = self.0.partition_point(|t| t.open < at).checked_sub(1);
         std::iter::successors(last, |&i| self.0[i].parent).map(|i| &self.0[i]).filter(move |t| at < t.shut)
     }
+
+    /// The ones whose bracket opens at `at`.
+    pub(crate) fn opened(&self, at: usize) -> Option<&Tokens> {
+        self.0.binary_search_by_key(&at, |t| t.open).ok().map(|i| &self.0[i])
+    }
 }
 
 /// Whether the include at `at`, `len` long, is a whole call (`include_str!(...)`) that the `macro_rules!` whose body opens

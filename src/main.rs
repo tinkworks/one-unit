@@ -766,10 +766,20 @@ fn real(path: &Path) -> PathBuf {
 }
 
 /// Whether cargo watches one of `files` for the build script of the package in `dir`, by what that `printed`. None if that can't
-/// be read.
+/// be read, or if it says nothing and one of the files below the package may be none of those that cargo would put in it.
 fn watches(dir: &Path, printed: &[PathBuf; 2], files: &[&Path]) -> Option<bool> {
     let text = printed.iter().find_map(|f| std::fs::read(f).ok())?;
-    let watched: Vec<PathBuf> = depinfo::watched(&String::from_utf8_lossy(&text)).iter().map(|path| real(&dir.join(path))).collect();
+    let text = String::from_utf8_lossy(&text);
+    let Some(watched) = depinfo::watched(&text) else {
+        let below: Vec<PathBuf> = files.iter().map(|f| real(f)).filter(|f| f.starts_with(dir)).collect();
+        // It leaves out a package below this one, and what the manifest says.
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        let all = !["include", "exclude", "\\"].iter().any(|key| manifest.contains(key));
+        let inner = |f: &PathBuf| f.ancestors().skip(1).take_while(|d| *d != dir).any(|d| d.join("Cargo.toml").exists());
+        let sure = below.iter().any(|f| all && !inner(f));
+        return if sure || below.is_empty() { Some(sure) } else { None };
+    };
+    let watched: Vec<PathBuf> = watched.iter().map(|path| real(&dir.join(path))).collect();
     Some(files.iter().map(|f| real(f)).any(|file| watched.iter().any(|w| file.starts_with(w))))
 }
 
@@ -815,14 +825,14 @@ impl Change {
         let mut gone = repo::gone_but_named(&top, &kept, &files, &listed, &sources)?;
         plan.add_namers(nodes, &gone.by);
         let (there, deleted): (Vec<&Path>, Vec<&Path>) = kept.iter().partition(|f| f.symlink_metadata().is_ok());
-        let mut readers = sources.readers(&there)?;
+        let mut readers = sources.readers(&there, false)?;
         readers.links.retain(|f| !lists.ignore.iter().any(|i| f.starts_with(i)));
         plan.add_readers(nodes, &readers);
         // Who names a deleted file tells by failing: its build, or a test that opens the file.
-        let namers = sources.readers(&deleted)?;
+        let namers = sources.readers(&deleted, true)?;
         plan.add_readers(nodes, &namers);
         readers.through.extend(namers.through);
-        gone.named.extend(namers.compiles.into_iter().chain(namers.scripts).map(|(_, file)| file));
+        gone.named.extend(namers.compiles.into_iter().chain(namers.scripts).chain(namers.handed).map(|(_, file)| file));
         drop(sources);
         Ok(Self { top, workspace, merge_base, files, lists, plan, gone, readers })
     }
@@ -912,17 +922,22 @@ impl Change {
         }
         let foreign = |node: usize, file: &Path| nodes[node].member && affected::owner(nodes, file) != Some(node);
         let mut compiled: BTreeMap<usize, BTreeSet<PathBuf>> = BTreeMap::new();
-        for (node, file) in self.readers.compiles.iter().filter(|(node, file)| foreign(*node, file)) {
+        let names = self.readers.compiles.iter().map(|at| (at, false));
+        let handed = self.readers.handed.iter().filter(|at| !self.readers.compiles.contains(at)).map(|at| (at, true));
+        for ((node, file), handed) in names.chain(handed).filter(|((node, file), _)| foreign(*node, file)) {
             let sources = compiled.entry(*node).or_insert_with(|| {
                 let own = built.artifacts.iter().filter(|a| a.package == nodes[*node].krate.id);
                 own.flat_map(|a| repo::reads(&self.workspace.root, a)).map(|f| real(&f)).collect()
             });
             if !sources.contains(&real(file)) {
-                reasons.push(format!(
-                    "{} changed and {} names it, but didn't compile it{hint}",
-                    self.shown(&[file]),
-                    nodes[*node].krate.name
-                ));
+                let (file, name) = (self.shown(&[file]), &nodes[*node].krate.name);
+                reasons.push(if handed {
+                    format!(
+                        "{file} changed and {name} hands it to a macro that didn't tell rustc of it, so cargo may have the old expansion"
+                    )
+                } else {
+                    format!("{file} changed and {name} names it, but didn't compile it{hint}")
+                });
             }
         }
         for (node, file) in self.readers.scripts.iter().filter(|(node, file)| foreign(*node, file)) {
