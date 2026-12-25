@@ -85,7 +85,7 @@ use anyhow::Context;
 use serde_json::Value;
 
 use crate::repo::{Documentable, Documents, Target};
-use crate::sha256;
+use one_unit::sha256;
 
 /// The environment variable that makes `one-unit` act as `rustdoc` for cargo, set only on the cargo it starts. It names the
 /// directory of the run ([`RunDir`]).

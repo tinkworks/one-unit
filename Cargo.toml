@@ -12,7 +12,9 @@ include = ["src/**", "README.md", "LICENSE-FSL.md"]
 # server, takes it with `default-features = false` and gets std alone. The binary needs `cli`.
 [features]
 default = ["cli"]
-cli = ["dep:anyhow", "dep:ci-verdict", "dep:clap", "dep:rustix", "dep:serde_json", "dep:signal-hook"]
+cli = ["clippy", "dep:ci-verdict", "dep:clap", "dep:rustix", "dep:signal-hook"]
+# `one_unit::clippy`, which runs cargo.
+clippy = ["dep:anyhow", "dep:serde_json"]
 
 [[bin]]
 name = "one-unit"

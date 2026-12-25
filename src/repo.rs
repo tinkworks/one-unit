@@ -1120,7 +1120,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
         Ok(dir) => list(metadata, key, known, &dir.join("Cargo.toml")),
         Err(_) => Ok(Vec::new()),
     };
-    let ignore = ours(&root, &meta["metadata"], "ignore", &["ignore", "prepush"])?;
+    let ignore = ours(&root, &meta["metadata"], "ignore", &["ignore", "prepush", "clippy"])?;
     let mut reads = Vec::new();
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();

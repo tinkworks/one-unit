@@ -10,8 +10,11 @@ Runs one test, or lints one crate, and says whether it passed.
   starts from it. No I/O.
 - `src/deps.rs`: which packages a change to `Cargo.lock` or the root `Cargo.toml` is about, the features in what
   `cargo tree` prints, and the `reads` of a package's `Cargo.toml` (or "can't tell"). No I/O.
-- `src/cfg.rs`: `cfg` predicates and their value on a target (`Target`, macOS on Apple silicon, Linux on x86-64).
-  No I/O.
+- `src/cfg.rs`: `cfg` predicates and their value on a target (`Target`: macOS on Apple silicon, Linux on x86-64 and Arm,
+  Windows on x86-64). No I/O.
+- `src/clippy.rs`: `clippy --affected`'s engine, in the library for mek (feature `clippy`): the lints of each target and feature
+  set, a crate once per key. `clippy/inputs.rs` is what a key holds, `clippy/cfgflags.rs` how a set's `--cfg` reaches every unit,
+  `clippy/sets.rs` the sets in the manifest. A key that leaves out an input is a wrong pass: when in doubt, put it in.
 - `src/platforms.rs`: which crates of a workspace can behave differently on one target than on another, from their
   manifests and a token scan of their sources (`Source`, kept by the caller). No I/O.
 - `src/named.rs`: which paths a Rust file writes, where rustc reads them from, and whether one leads to a given file. No I/O.
