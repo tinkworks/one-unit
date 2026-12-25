@@ -1811,6 +1811,34 @@ fn affected_takes_no_function_of_a_type_for_the_glob_crates() {
     }
 }
 
+/// Code that lists only the directories it makes, with a module called `glob`, strings with a `*` and the names of directories in
+/// other paths. The plan of one that does list the file's directory says so, and not that it names the file.
+#[test]
+fn affected_takes_no_crate_that_lists_what_it_makes_for_a_reader() {
+    let ws = Ws::new("own-lists");
+    let code = |uses: &str, dir: &str| {
+        format!(
+            "{uses}\nfn up(v: &mut Vec<u8>, made: &Path) {{\n    v.pop();\n    v.ends_with(b\"**\");\n    std::fs::read_dir({dir});\n}}\n"
+        )
+    };
+    for (uses, dir, file, reads) in [
+        ("use base::glob::pattern::{Case, Mode};", "made", "NOTES.md", false),
+        ("use base::glob::{Pattern, glob};", "made", "NOTES.md", true),
+        ("", "made.join(\"x/base\")", "base/src/lib.rs", false),
+        ("", "made.join(\"base\")", "base/src/lib.rs", true),
+    ] {
+        ws.write("NOTES.md", "a\n");
+        ws.write("lone/src/lib.rs", &code(uses, dir));
+        ws.commit(&format!("{uses}{dir}"));
+        ws.write(file, "// Other.\n");
+        let (code, out, err) = ws.plan(".", &["HEAD"], &[]);
+        let why = format!("test lone: lists directories, maybe one above {file}, which changed");
+        assert_eq!(out.contains(&why), reads, "{uses} {dir}: {code:?} {out}{err}");
+        assert_eq!(out.contains("lone"), reads, "{uses} {dir}: {out}{err}");
+        ws.reset();
+    }
+}
+
 /// A package at the root has its members' files below it, so its code needn't go up to them.
 #[test]
 fn affected_tests_a_root_package_that_puts_the_path_of_a_members_file_together_or_lists_its_own_directory() {

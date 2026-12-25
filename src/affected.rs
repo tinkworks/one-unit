@@ -116,6 +116,8 @@ pub(crate) enum Why {
     Reads(PathBuf),
     /// Something in it leads to this changed file of another crate.
     Names(PathBuf),
+    /// Its code lists directories, and one above this changed file of another crate can be among them.
+    Lists(PathBuf),
     MayRead,
     /// This file of its own may name one that is gone.
     MayName(PathBuf),
@@ -130,6 +132,7 @@ impl Why {
             Self::Changed(path) => format!("{} changed", shown(path)),
             Self::Reads(path) => format!("its `reads` cover {}, which changed", shown(path)),
             Self::Names(path) => format!("names {}, which changed", shown(path)),
+            Self::Lists(path) => format!("lists directories, maybe one above {}, which changed", shown(path)),
             Self::MayRead => "may read a changed file of another crate".to_owned(),
             Self::MayName(path) => format!("{} may name a deleted file", shown(path)),
             Self::Says(text) => text.clone(),
@@ -185,7 +188,8 @@ impl Plan {
         for (&i, files) in readers.sure.iter().filter(|(i, _)| nodes[**i].member) {
             if let Some(file) = files.first().filter(|_| !self.changed.contains(&nodes[i].krate)) {
                 // Also when it was there as a dependent: this is why its tests run.
-                self.why.insert(nodes[i].krate.clone(), Why::Names(file.clone()));
+                let why = if readers.lists.contains(&(i, file.clone())) { Why::Lists } else { Why::Names };
+                self.why.insert(nodes[i].krate.clone(), why(file.clone()));
             }
         }
         self.changed.extend(members(nodes, sure.clone()));
