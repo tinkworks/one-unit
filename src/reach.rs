@@ -92,8 +92,8 @@ pub struct Sources<'a> {
 /// - the crate has a build script, or it or a crate that uses it is a proc macro or has build dependencies: its code runs
 ///   while others are compiled;
 /// - a package from elsewhere uses it, whose manifest isn't here;
-/// - a file of the crate can't be read, or tells where it is (`line!`), takes in Rust source as text, gives a standard
-///   macro's name to another, or turns on an unstable feature;
+/// - a file of the crate can't be read, or tells where it is (`line!`), takes in Rust source (`include!`), gives a standard
+///   macro's name to another, or turns on an unstable feature, outside a `#[cfg(test)]` module;
 /// - a package's `reads` names the file.
 ///
 /// Beyond what [`reach_reading`] can't see, it doesn't know what another crate's macro does with this one: one that asks for

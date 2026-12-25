@@ -18,6 +18,11 @@
 //! - both, when anything below it is a build script, a procedural macro or a package from elsewhere, which isn't read to find out,
 //!   and when the configuration has rustflags.
 //!
+//! A crate also has a key that holds only what its lint can see of the path dependencies (`interface`): not a comment, a `#[cfg(test)]`
+//! module or the body of a plain function. So it isn't linted again when that is all that changed below it. This doesn't
+//! say that what is below compiles, so it counts only when each dependency with another source than the stamp names is
+//! itself a crate the set lints, as the same unit: then that is what fails.
+//!
 //! What can't be proven unchanged is linted. A crate above a build script or a procedural macro of the repository, which can read
 //! anything, has no stamp. Nor has one that read something its key doesn't hold (`#[path]`, `include!`, a variable of the
 //! machine): rustc lists what it read, so that is known after the lint, and no later set is answered from that lint either.
@@ -44,7 +49,7 @@ mod inputs;
 mod sets;
 
 /// Part of every key: a change to how keys are made starts every stamp over.
-const KEY_VERSION: &str = "one-unit-clippy-1";
+const KEY_VERSION: &str = "one-unit-clippy-2";
 
 /// One target and feature set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -327,10 +332,23 @@ impl Graph {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
     digest: String,
+    /// The same, with only what a dependent's check can see of each path package below the crate; `None` when that is no less.
+    seen: Option<String>,
+    /// The path packages below the crate, by name.
+    below: BTreeMap<String, Dependency>,
     /// Whether it holds the target, the cfgs and the environment, all of them.
     sensitive: bool,
     /// Why it can't hold all that the lint reads, so that no stamp says it passed.
     unprovable: Option<&'static str>,
+}
+
+/// A path package below a crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Dependency {
+    /// Its whole source.
+    digest: String,
+    /// Whether the set lints it, and with that compiles it just as it is below any other crate: then what is wrong with it fails there.
+    covered: bool,
 }
 
 /// What the keys of a set hold beside the crates' own.
@@ -345,6 +363,9 @@ struct Ground {
 #[derive(Clone, Copy)]
 struct Below {
     hash: [u8; 32],
+    /// The same with only what the unit sees of the path packages below it, and that with only what is seen of its own too.
+    sees: [u8; 32],
+    seen: [u8; 32],
     /// Whether it may tell the set's cfgs and environment, and the target, from others.
     sensitive: bool,
     platform: bool,
@@ -364,13 +385,21 @@ impl Walk<'_> {
             return Ok(done);
         }
         let u = &self.graph.units[i];
-        let mut ctx = digest();
+        // The package's source, and all else but the packages below.
+        let (mut own, mut ctx) = (digest(), digest());
+        let mut own_seen = None;
         let (name, dir) = package(&u.pkg);
         let (mut sensitive, mut platform, mut unprovable) = (true, true, None);
         if let Some(dir) = dir {
             let source = sources.get(&dir)?;
             feed(&mut ctx, format!("path {name}"));
-            ctx.update(&source.digest);
+            own.update(&source.digest);
+            // Only what is checked: code that was built runs. A build script says how the crate is compiled.
+            let script = u.deps.iter().any(|(_, i)| self.graph.units[*i].mode == "run-custom-build");
+            let test = self.base.opens || self.set.cfg.iter().any(|cfg| cfg.contains("test"));
+            if u.mode == "check" && !u.host && u.id.contains("lib") && !u.id.contains("proc-macro") && !script && !test {
+                own_seen = source.seen(&dir, &u.src).copied();
+            }
             // These run, and can read anything.
             if u.mode == "run-custom-build" {
                 unprovable = Some("a build script of the repository can read anything");
@@ -400,17 +429,57 @@ impl Walk<'_> {
             sensitive |= below.sensitive;
             platform |= below.platform;
             unprovable = unprovable.or(below.unprovable);
-            deps.push((extern_name, below.hash));
+            deps.push((extern_name, below.hash, below.seen));
         }
         deps.sort();
-        for (extern_name, hash) in deps {
-            feed(&mut ctx, extern_name);
-            ctx.update(&hash);
-        }
-        let below = Below { hash: finish(ctx), sensitive, platform, unprovable };
+        let (own, ctx) = (finish(own), finish(ctx));
+        let whole = |own: &[u8; 32], seen: bool| {
+            let mut whole = digest();
+            whole.update(&ctx);
+            whole.update(own);
+            for (extern_name, hash, below) in &deps {
+                feed(&mut whole, extern_name);
+                whole.update(if seen { below } else { hash });
+            }
+            finish(whole)
+        };
+        let sees = whole(&own, true);
+        let shown = own_seen.map_or(sees, |own| whole(&own, true));
+        let below = Below { hash: whole(&own, false), sees, seen: shown, sensitive, platform, unprovable };
         self.done[i] = Some(below);
         Ok(below)
     }
+}
+
+/// The path packages below the units `roots`, those of the package `pkg`. `None` when two have the same name.
+fn dependencies(
+    graph: &Graph,
+    pkg: &str,
+    sources: &mut Sources,
+    wanted: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<Option<BTreeMap<String, Dependency>>> {
+    let mut next: Vec<usize> = graph.roots.iter().copied().filter(|r| graph.units[*r].pkg == pkg).collect();
+    let (mut seen, mut dirs) = (BTreeSet::new(), BTreeMap::new());
+    let mut out = BTreeMap::new();
+    while let Some(i) = next.pop() {
+        if !seen.insert(i) {
+            continue;
+        }
+        let unit = &graph.units[i];
+        next.extend(unit.deps.iter().map(|(_, i)| *i));
+        let (name, Some(dir)) = package(&unit.pkg) else { continue };
+        if unit.pkg == pkg {
+            continue;
+        }
+        let digest = sha256::text(&sources.get(&dir)?.digest);
+        let covered = wanted(&name) && graph.roots.contains(&i);
+        let known = out.entry(name.clone()).or_insert(Dependency { digest, covered });
+        known.covered &= covered;
+        if dirs.entry(name).or_insert_with(|| dir.clone()) != &dir {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The key in `set` of each crate that `graph` lints and that is `wanted`, by name.
@@ -431,8 +500,7 @@ fn crate_keys(
         }
     }
     let mut keys = BTreeMap::new();
-    for (pkg, mut units) in roots {
-        units.sort_unstable_by_key(|u| u.hash);
+    for (pkg, units) in roots {
         let (name, dir) = package(pkg);
         let dir = dir.with_context(|| format!("{name} is linted and is no path package"))?;
         let all = set.exhaustive || base.sensitive;
@@ -446,9 +514,6 @@ fn crate_keys(
         feed(&mut ctx, KEY_VERSION);
         ctx.update(&base.digest);
         ctx.update(base.clippy(&dir)?);
-        for unit in &units {
-            ctx.update(&unit.hash);
-        }
         if let Some(cfgs) = neutral {
             feed(&mut ctx, "any target");
             feed(&mut ctx, cfgs);
@@ -464,8 +529,23 @@ fn crate_keys(
                 feed(&mut ctx, v);
             }
         }
-        let digest = sha256::text(&finish(ctx));
-        keys.insert(name, Key { digest, sensitive: sensitive && neutral.is_none(), unprovable });
+        let ctx = finish(ctx);
+        let key = |what: &str, of: fn(&Below) -> [u8; 32]| {
+            let mut hashes: Vec<[u8; 32]> = units.iter().map(of).collect();
+            hashes.sort_unstable();
+            let mut key = digest();
+            feed(&mut key, what);
+            key.update(&ctx);
+            for hash in &hashes {
+                key.update(hash);
+            }
+            sha256::text(&finish(key))
+        };
+        let below = dependencies(graph, pkg, sources, wanted)?;
+        let seen = (below.is_some() && units.iter().any(|u| u.sees != u.hash)).then(|| key("seen", |u| u.sees));
+        let below = below.unwrap_or_default();
+        let sensitive = sensitive && neutral.is_none();
+        keys.insert(name, Key { digest: key("whole", |u| u.hash), seen, below, sensitive, unprovable });
     }
     Ok(keys)
 }
@@ -524,7 +604,7 @@ struct Plan {
 
 /// Assigns each crate to the first set that reaches its key. `keys` holds each set's crates' keys, in the sets' order; `passed` gives
 /// the text of a key's stamp.
-fn assign(sets: &[&Set], keys: &[BTreeMap<String, Key>], passed: &dyn Fn(&str) -> Option<String>) -> Vec<Plan> {
+fn assign(sets: &[&Set], keys: &[BTreeMap<String, Key>], passed: &dyn Fn(&Key) -> Option<String>) -> Vec<Plan> {
     let mut first: HashMap<&str, &str> = HashMap::new();
     let mut plans = Vec::new();
     for (set, keys) in sets.iter().zip(keys) {
@@ -535,7 +615,7 @@ fn assign(sets: &[&Set], keys: &[BTreeMap<String, Key>], passed: &dyn Fn(&str) -
                 continue;
             }
             first.entry(&key.digest).or_insert(&set.name);
-            match key.unprovable.map_or_else(|| passed(&key.digest), |_| None) {
+            match key.unprovable.map_or_else(|| passed(key), |_| None) {
                 Some(text) => drop(plan.reused.insert(name.clone(), text)),
                 None => drop(plan.lint.insert(name.clone(), key.digest.clone())),
             }
@@ -556,6 +636,28 @@ fn stamped(dir: Option<&Path>, key: &str) -> Option<String> {
         drop(file.set_modified(std::time::SystemTime::now()));
     }
     Some(text)
+}
+
+/// The text of the stamp that says `key` passed: the one with all of its inputs, or else the one with what its lint sees of them.
+fn passed(dir: Option<&Path>, key: &Key) -> Option<String> {
+    stamped(dir, &key.digest).or_else(|| answers(&stamped(dir, key.seen.as_deref()?)?, &key.below))
+}
+
+/// What a stamp for [`Key::seen`] says, if it counts: each package below has the source it had, or is covered. The files such a
+/// package read then are left out, as it may not read them now, and its own lint says what it does.
+fn answers(text: &str, below: &BTreeMap<String, Dependency>) -> Option<String> {
+    let sources: HashMap<&str, &str> = text.lines().filter_map(|line| line.strip_prefix(':')?.split_once('\t')).collect();
+    let changed = |name: &str| below.get(name).is_some_and(|now| sources.get(name) != Some(&now.digest.as_str()));
+    if below.iter().any(|(name, now)| !now.covered && changed(name)) {
+        return None;
+    }
+    let files = text.lines().filter(|line| !line.starts_with(':') && line.split_once('\t').is_some_and(|(name, _)| !changed(name)));
+    Some(files.flat_map(|line| [line, "\n"]).collect())
+}
+
+/// The packages below a crate, for the text of its stamp for [`Key::seen`]. No package's name has a `:`.
+fn below_text(below: &BTreeMap<String, Dependency>) -> String {
+    below.iter().flat_map(|(name, now)| [":", name, "\t", &now.digest, "\n"]).collect()
 }
 
 /// Writes a stamp whole or not at all: another run can read it, or write the same one, at any time. Best effort: without it the crate
@@ -615,7 +717,13 @@ fn stamp(plan: &Plan, after: &BTreeMap<String, Key>, graph: &Graph, read: &Read,
         }
         match of.unprovable.map_or(files, |why| Err(why.to_owned())) {
             Err(why) => say(&format!("   {name}: linted every time: {why}")),
-            Ok(files) => wrote |= stamps.is_some_and(|dir| write_stamp(dir, key, &stamp_text(&files))),
+            Ok(files) => {
+                let (Some(dir), text) = (stamps, stamp_text(&files)) else { continue };
+                wrote |= write_stamp(dir, key, &text);
+                if let Some(seen) = &of.seen {
+                    wrote |= write_stamp(dir, seen, &format!("{}{text}", below_text(&of.below)));
+                }
+            }
         }
     }
     // Once, not for each stamp: it reads the whole directory.
@@ -857,7 +965,7 @@ pub fn run(root: &Path, sets: &[Set], stamps: Option<&Path>) -> anyhow::Result<R
     let missing: Vec<&str> = wanted.into_iter().filter(|name| !keys.iter().any(|k| k.contains_key(*name))).map(String::as_str).collect();
     ensure!(missing.is_empty(), "no set lints {}", missing.join(", "));
 
-    let plans = assign(&sets.iter().collect::<Vec<_>>(), &keys, &|key| stamped(stamps, key));
+    let plans = assign(&sets.iter().collect::<Vec<_>>(), &keys, &|key| passed(stamps, key));
     let mut report = Report::default();
     // The keys whose lint passed here without saying so for another set with the same key.
     let mut unproven: BTreeSet<String> = BTreeSet::new();
@@ -940,7 +1048,21 @@ mod tests {
     use super::*;
 
     fn key(digest: &str, unprovable: Option<&'static str>) -> Key {
-        Key { digest: digest.to_owned(), sensitive: false, unprovable }
+        Key { digest: digest.to_owned(), seen: None, below: BTreeMap::new(), sensitive: false, unprovable }
+    }
+
+    #[test]
+    fn a_stamp_for_what_is_seen_counts_when_what_changed_is_linted_too() {
+        let below = |of: &[(&str, &str, bool)]| -> BTreeMap<String, Dependency> {
+            of.iter().map(|&(name, digest, covered)| (name.to_owned(), Dependency { digest: digest.to_owned(), covered })).collect()
+        };
+        let text = below_text(&below(&[("a", "1", false), ("b", "2", false)])) + "app\tsrc/lib.rs\na\tsrc/lib.rs\nb\tsrc/lib.rs\n";
+        let all = Some("app\tsrc/lib.rs\na\tsrc/lib.rs\nb\tsrc/lib.rs\n");
+        assert_eq!(answers(&text, &below(&[("a", "1", false), ("b", "2", false)])).as_deref(), all);
+        assert_eq!(answers(&text, &below(&[("a", "3", false), ("b", "2", true)])), None, "nothing says that `a` still compiles");
+        let without = Some("app\tsrc/lib.rs\nb\tsrc/lib.rs\n");
+        assert_eq!(answers(&text, &below(&[("a", "3", true), ("b", "2", false)])).as_deref(), without, "`a` may not read it now");
+        assert_eq!(answers(&text, &below(&[("a", "1", false), ("c", "2", false)])), None, "one the stamp doesn't name");
     }
 
     #[test]
@@ -952,7 +1074,7 @@ mod tests {
             BTreeMap::from([("app".into(), key("1", None)), ("old".into(), key("4", None))]),
             BTreeMap::from([("app".into(), key("1", None))]),
         ];
-        let passed = |key: &str| ["2", "3"].contains(&key).then(String::new);
+        let passed = |key: &Key| ["2", "3"].contains(&key.digest.as_str()).then(String::new);
         let plans = assign(&sets.iter().collect::<Vec<_>>(), &keys, &passed);
         let lint = |names: &[(&str, &str)]| names.iter().map(|(n, k)| ((*n).to_owned(), (*k).to_owned())).collect::<BTreeMap<_, _>>();
         // A stamp can't answer for `script`, whatever it says.

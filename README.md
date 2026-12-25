@@ -471,7 +471,7 @@ differ only in comments that aren't documentation, blank space, `#[cfg(test)]` m
 plain: not `const`, `async`, generic, `#[inline]`, in a trait or returning `impl Trait`, and with no `impl` and no macro but
 the standard ones inside. `sources` gives the repository's paths, and a file's text before and after the change. It is a token
 scan, so what it isn't sure of counts as seen: a crate with a build script, one that a proc macro or a package with build
-dependencies uses, a file that says `line!` or takes in Rust source as text. It can't see what another crate's macro does with the
+dependencies uses, a file that says `line!` or takes in Rust source. It can't see what another crate's macro does with the
 crate's code. **Don't pick tests with it**: a dependent's tests run the bodies it leaves out.
 
 `one_unit::platforms::platforms(lock, crates, paths, source, on, against)` answers which crates can behave differently
@@ -537,6 +537,19 @@ dependency, the toolchain, and the files and variables that configure cargo and 
 - all of these count for a crate above a build script, a procedural macro or a package from a registry or git, which it doesn't
   read. So a crate that uses `serde` is linted for every target.
 
+A crate that passed isn't linted again for a change below it that its lint can't see: in a comment, a `#[cfg(test)]` module or the body
+of a plain function, as for [`reach_lints`](#as-a-library). The crate that changed is linted, and says whether it still compiles. So this
+holds only for a crate that the set lints as it builds it for the others, and not for one that
+
+- has a build script or is a procedural macro, or is built rather than checked, for one of these;
+- can tell its lines or its source (`line!`, `include!`), turns on an unstable feature, or can't be read as Rust;
+- takes all names of another crate (`use other::*`, `extern crate`), or calls a macro outside a function's body that is neither
+  standard nor defined in that file: what such a macro does isn't seen. `#[cfg(test)]` modules, and `tests`, `benches` and `examples` beside a
+  library in `src`, may do any of this. A derive or an attribute macro that tells its line, and a macro with a standard
+  one's name that comes in by a `*` of the crate's own names, are missed.
+
+Nor does it hold with rustflags that may have `--cfg test` or an unstable flag.
+
 What passed is remembered in `one-unit-clippy` in the target directory, which `cargo clean` removes. A crate above a build script or
 procedural macro of the repository isn't remembered, as those can read anything, nor is one that read a file or a variable of the
 machine that its inputs don't hold (`include_str!("../../x")`). These are linted each time, which cargo answers from its cache when
@@ -563,6 +576,16 @@ On tinkworks/waaagh at 00def72 with three sets (no features, `waaagh/postgres`, 
 
 So it isn't faster than cargo where cargo's cache is warm and each set has other inputs, as here: reading what the inputs are takes about a
 second. It saves the crates that are the same in several sets, above all on several targets, where cargo lints each for each.
+
+What a crate can't see below it saves more the more crates use the one that changed. There, with the same sets, a VM with 4 cores of a 2.3 GHz
+Xeon, 25 December 2026, `one-unit clippy --affected HEAD` after a new comment at the end of a crate's `lib.rs`, medians of 3 to 5 rounds,
+against the same command built from 325aa84, which lints every dependent again:
+
+| The comment is in | Crate lints | Time |
+| --- | --- | --- |
+| `crates/waaagh-core`, which 6 crates use, directly or not | 2, before 19 | 3.5 s, before 4.2 s |
+| the same with `CARGO_INCREMENTAL=0`, as in CI | 2, before 19 | 5.5 s, before 7.8 s |
+| `crates/waaagh-jobs`, which 1 crate uses | 3, before 6 | 3.2 s, before 3.0 s |
 
 A program can take the same as a library, `one_unit::clippy::run(root, sets, stamps)`, with `default-features = false` and the feature
 `clippy`. It adds `anyhow` and `serde_json`, and runs cargo.
