@@ -318,6 +318,11 @@ The root `Cargo.toml` and `Cargo.lock` are compared with the merge base, and nar
 
 `Cargo.lock` is looked at after cargo resolved the graph, so an edit that makes cargo rewrite it counts.
 
+**When git ignores `Cargo.lock`**, as in many libraries, nothing shows which packages a changed `Cargo.toml` moved for other
+members. So when the merge base has no `Cargo.lock` and a `Cargo.toml` changed, a pass is 125 if a member whose tests didn't run
+uses any package from a registry or a git repository, directly or through others. The answer names the lockfile and those members.
+A member that uses only packages by path can't be broken this way. Commit the lockfile to have the change narrowed instead.
+
 When these steps passed and a `Cargo.toml` or `Cargo.lock` changed, the features each package has in a build of the whole
 workspace are compared with the merge base too. Every other member that uses a package that gained or lost one may rely on a
 feature that only the changed crate asked for, so clippy and the tests run for it, in steps of their own:
@@ -360,8 +365,8 @@ two lines. A plan is never an answer about the change:
 
 - **0** is a plan, and nothing is known yet that would keep a run from passing. The last line starts with `planned`, never with `passed`.
 - **125** with lines is a plan of a run that won't pass, whatever the steps say: a file that no step covers changed, a deleted
-  file may still be named, or features can't be read (which a run needs only while there are members it didn't test). The last
-  line has the reason. Such a run is 125, or 1 if a step fails.
+  file may still be named, or features can't be read or git has no old `Cargo.lock` for a changed manifest (which a run needs only
+  while there are members it didn't test). The last line has the reason. Such a run is 125, or 1 if a step fails.
 - **125** without lines is no plan: `affected` would stop there too, before it builds, with the same message.
 
 What only a build tells is not in the plan: whether a step fails, which files rustc read, and what a build script says to watch. By
@@ -616,6 +621,8 @@ it read. A library and a binary that share a file, or two `--target`s, each need
   `required-features` are off, or what `-- --lib` excludes.
 - a crate below that doesn't compile. One that fails its own lints is 1, whatever else can't be told.
 - features that the change turned on or off for a crate it didn't lint.
+- a changed `Cargo.toml` when git has no `Cargo.lock` at the merge base, if a crate it didn't lint uses a package from a registry or
+  a git repository.
 - files that changed while they were read, twice in a row.
 - with a base, a `build.target` in a configuration file that isn't this machine: name it with `-- --target`, so that the graph has it.
 - `RUST_TARGET_PATH`, and a crate that reads `RUSTC_BOOTSTRAP` itself.
@@ -721,6 +728,8 @@ git bisect run one-unit test rb::e2e serves_http
 - `affected` reads the graph for the machine it runs on, also when `build.target` names another. An old warning in
   a dependent, or in a member that a checked crate uses, fails too, as it does in `cargo clippy --workspace`. So does one, or a
   test that failed before, in a member that is there because of its features.
+- A `Cargo.lock` that git ignores can change with no change that git sees, by `cargo update` or a new version in the registry.
+  `affected` doesn't notice that: it asks for the lockfile only when a `Cargo.toml` changed (see [Affected](#affected)).
 - Files marked `skip-worktree` or `assume-unchanged` are not seen by git, so not by it.
 
 ## License

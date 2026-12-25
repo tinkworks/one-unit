@@ -976,6 +976,33 @@ impl Change {
         features_around(&self.workspace, &self.top, &self.merge_base, &self.files)
     }
 
+    /// Why members that aren't in `checked` can break although their files didn't change: a changed manifest can move a package that
+    /// others use too, and with no lockfile in git at the merge base nothing shows which.
+    fn unlocked(&self, checked: &BTreeSet<Krate>) -> Option<String> {
+        let (root, nodes) = (&self.workspace.root, &self.workspace.nodes);
+        // `--ignore` can't speak for the manifest of a crate that cargo loaded. A deleted one may have been a member's.
+        let loaded = |f: &Path| f.parent().is_some_and(|dir| dir == root || nodes.iter().any(|n| n.dir.as_deref() == Some(dir)));
+        let ignored = |f: &Path| self.lists.ignore.iter().any(|i| f.starts_with(i));
+        let manifests: Vec<&Path> = self.files.iter().map(PathBuf::as_path).filter(|f| f.ends_with("Cargo.toml")).collect();
+        let manifests: Vec<&Path> = manifests.into_iter().filter(|f| loaded(f) || !ignored(f)).collect();
+        if manifests.is_empty() {
+            return None;
+        }
+        // A package by path has one version, the one that is there.
+        let movable = (0..nodes.len()).filter(|&i| nodes[i].source.is_some()).collect();
+        let left = &affected::who_uses(nodes, &movable) - checked;
+        let lock = root.join("Cargo.lock");
+        if left.is_empty() || repo::before(&self.top, &self.merge_base, &lock).is_some() {
+            return None;
+        }
+        Some(format!(
+            "{} changed and git has no {} at the merge base to show which packages that moved, so it can break {}",
+            self.shown(&manifests),
+            self.shown(&[&lock]),
+            names(&left)
+        ))
+    }
+
     /// Who is left to check for changed features after `steps`, or why that can't be told.
     fn shared(&self, steps: &[(&str, Vec<Krate>); 2]) -> Result<Option<Shared<'_>>, String> {
         let tested = &steps[1].1;
@@ -1044,7 +1071,10 @@ impl Change {
         say("only a build tells the rest: it can fail, add crates (one that turns out to read a changed file is tested, and who uses it \
              is linted), or end in 125 (such as for a changed source file that nothing compiles)");
         let count = format!("{what}: clippy {}, test {}, of {} crates", linted.len(), tested.len(), self.plan.members);
-        let reasons: Vec<String> = self.uncovered().into_iter().flatten().chain(shared.err()).chain(late).collect();
+        // As a run counts them.
+        let rechecked = shared.as_ref().ok().and_then(Option::as_ref).into_iter().flat_map(|shared| &shared.crates);
+        let unlocked = self.unlocked(&steps[1].1.iter().chain(rechecked).cloned().collect());
+        let reasons: Vec<String> = self.uncovered().into_iter().flatten().chain(unlocked).chain(shared.err()).chain(late).collect();
         anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({PLANNED}: {count})", reasons.join("; "));
         Ok(Answered::Planned(count))
     }
@@ -1077,6 +1107,7 @@ impl Change {
             }
         }
 
+        reasons.extend(self.unlocked(&linted.iter().cloned().collect()));
         if self.can_refeature(linted.len()) {
             let nodes = &self.workspace.nodes;
             match self.features() {
@@ -1328,10 +1359,14 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     if crates.len() > tested.len() {
         ran.push(format!("clippy {}", names(crates.iter().filter(|k| !tested.contains(k)))));
     }
+    let mut checked: BTreeSet<Krate> = tested.iter().cloned().collect();
     let mut blind = None;
     match change.shared(&steps) {
         Ok(Some(shared)) => match recheck(&shared, &steps, filterset)? {
-            (Verdict::Passed, which) => ran.push(format!("for changed features {which}")),
+            (Verdict::Passed, which) => {
+                ran.push(format!("for changed features {which}"));
+                checked.extend(shared.crates);
+            }
             (verdict, which) => return Ok((verdict, format!("{what}: {which}")).into()),
         },
         Ok(None) => {}
@@ -1356,6 +1391,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         let why = "changed and the tests ran without it, behind a feature only a dependent turns on (try --all-features)";
         reasons.push(format!("{} {why}", shown(&untested)));
     }
+    reasons.extend(change.unlocked(&checked));
     reasons.extend(blind);
     anyhow::ensure!(reasons.is_empty(), "can't tell, {} ({ran})", reasons.join("; "));
     Ok((Verdict::Passed, ran).into())
