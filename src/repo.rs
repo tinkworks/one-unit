@@ -340,7 +340,7 @@ pub(crate) fn changed(
 }
 
 /// The text of a file at the merge base.
-fn before(top: &Path, merge_base: &str, path: &Path) -> Option<String> {
+pub(crate) fn before(top: &Path, merge_base: &str, path: &Path) -> Option<String> {
     let mut object = std::ffi::OsString::from(format!("{merge_base}:"));
     object.push(path.strip_prefix(top).ok()?);
     let out = Command::new("git").arg("-C").arg(top).arg("show").arg(object).stdin(Stdio::null()).output().ok()?;

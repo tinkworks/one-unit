@@ -3026,6 +3026,73 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone ("), "{err}");
 }
 
+/// `dep` 1.12.0 and 1.13.0, as if from crates.io.
+fn vendor_two_versions(ws: &Ws) {
+    let vendor = ws.root.join("registry");
+    for version in ["1.12.0", "1.13.0"] {
+        let dir = vendor.join(format!("dep-{version}"));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("Cargo.toml"), package("dep", "").replace("0.0.0", version)).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join(".cargo-checksum.json"), "{\"files\":{},\"package\":null}").unwrap();
+    }
+    let config = format!("[source.crates-io]\nreplace-with = \"two\"\n\n[source.two]\ndirectory = \"{}\"\n", vendor.display());
+    fs::create_dir_all(ws.root.join("cargo-home")).unwrap();
+    fs::write(ws.root.join("cargo-home/config.toml"), config).unwrap();
+}
+
+#[test]
+fn a_manifest_that_moved_a_package_is_no_pass_when_git_ignores_the_lockfile() {
+    let ws = Ws::new("ignored-lock");
+    vendor_two_versions(&ws);
+    let on = |name: &str, version: &str| package(name, &format!("[dependencies]\ndep = \"{version}\"\n"));
+    ws.write("app/Cargo.toml", &package("app", ""));
+    ws.write("app/src/lib.rs", "");
+    ws.write("base/Cargo.toml", &on("base", "=1.12.0"));
+    ws.write("lone/Cargo.toml", &on("lone", "1"));
+    ws.lock();
+    ws.commit("locked");
+    let bump = || ws.write("base/Cargo.toml", &on("base", "=1.13.0"));
+
+    // With the lockfile in git, it shows that `lone` has another version now.
+    bump();
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected HEAD: clippy and test base, lone ("), "{err}");
+
+    ws.reset();
+    ws.git(&["rm", "--quiet", "--cached", "Cargo.lock"]);
+    ws.write(".gitignore", "Cargo.lock\n");
+    ws.commit("no lock file");
+    bump();
+    let why = "can't tell, base/Cargo.toml changed and git has no Cargo.lock at the merge base to show which packages that moved, \
+               so it can break lone (";
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains(why), "{err}");
+    // `--ignore` is no word for the manifest of a crate that cargo loaded.
+    let (code, err) = ws.affected(&["HEAD", "--ignore", "base"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains(why), "{err}");
+    let (code, err) = ws.one_unit(".", &["rustdoc", "HEAD"], &[]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains(why), "{err}");
+
+    // No manifest changed, so none moved a package.
+    ws.reset();
+    ws.write("base/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // Nobody is left that uses a package that can move: `app` has none.
+    ws.reset();
+    bump();
+    ws.write("lone/src/lib.rs", "// x\n");
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected HEAD: clippy and test base, lone ("), "{err}");
+}
+
 #[test]
 fn affected_does_not_blame_the_change_for_a_feature_that_another_crate_gives() {
     let ws = Ws::with_shared("shared-unasked");
