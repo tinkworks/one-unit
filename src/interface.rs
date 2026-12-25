@@ -16,7 +16,8 @@
 //! - one under an attribute that isn't one of [`ATTRIBUTES`], on it or on what is around it, or among a macro's tokens: a
 //!   macro can make anything of it.
 //!
-//! [`File::whole_crate_matters`] says when not even that holds for the crate the file is in.
+//! [`File::whole_crate_matters`] says when not even that holds for the crate the file is in, and [`File::takes_foreign_names`]
+//! when it may not because of what another crate's macro does.
 
 use std::ops::Range;
 
@@ -49,6 +50,16 @@ const MACROS: &[&str] = &[
     "write",
     "writeln",
 ];
+
+/// More of the standard library's macros, which mean the same wherever they are written.
+#[cfg(feature = "clippy")]
+const PLACELESS: &[&str] = &["compile_error", "include_bytes", "include_str", "thread_local"];
+
+/// Where a path to the standard library or to the crate itself starts.
+#[cfg(feature = "clippy")]
+const STANDARD: &[&str] = &["alloc", "core", "std"];
+#[cfg(feature = "clippy")]
+const OWN: &[&str] = &["crate", "self", "super"];
 
 /// The attributes that leave a function's body as it is and to itself.
 const ATTRIBUTES: &[&str] = &[
@@ -101,6 +112,28 @@ struct Token<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Interface(Vec<(bool, String)>);
 
+#[cfg(feature = "clippy")]
+impl Interface {
+    /// The same bytes only for the same interface.
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (spaced, text) in &self.0 {
+            out.push(u8::from(*spaced));
+            out.extend(text.len().to_le_bytes());
+            out.extend(text.as_bytes());
+        }
+        out
+    }
+}
+
+/// What the walk over a file's items finds.
+#[derive(Default)]
+struct Found {
+    kept: Vec<(bool, String)>,
+    /// Where the `#[cfg(test)]` modules are, in order: no dependent is built with them.
+    tests: Vec<Range<usize>>,
+}
+
 /// A Rust file's tokens.
 pub(crate) struct File<'a>(Vec<Token<'a>>);
 
@@ -129,18 +162,35 @@ impl<'a> File<'a> {
     }
 
     pub(crate) fn interface(&self) -> Interface {
-        let mut out = Vec::new();
+        Interface(self.walk().kept)
+    }
+
+    fn walk(&self) -> Found {
+        let mut out = Found::default();
         self.items(0..self.0.len(), 0, &mut out);
-        Interface(out)
+        out
+    }
+
+    /// The places of the tokens outside `#[cfg(test)]` modules.
+    fn shown(&self) -> Vec<usize> {
+        let mut shown = Vec::with_capacity(self.0.len());
+        let mut at = 0;
+        for tests in self.walk().tests {
+            shown.extend(at..tests.start);
+            at = tests.end;
+        }
+        shown.extend(at..self.0.len());
+        shown
     }
 
     /// Whether any change to this file's crate may be one a dependent sees, whatever [`File::interface`] says: the file asks
-    /// where it is (`line!`, `column!`, `Location::caller`), so blank space counts; it takes in Rust source as text, or a
-    /// file it doesn't name plainly; it gives one of the names in [`MACROS`] or [`ATTRIBUTES`] to something else; or it
-    /// turns on an unstable feature, some of which let a body give a type its meaning.
+    /// where it is (`line!`, `column!`, `Location::caller`), so blank space counts; it takes in Rust source, as text or as
+    /// code from a file that may not be scanned; it gives one of the names in [`MACROS`] or [`ATTRIBUTES`] to something else; or
+    /// it turns on an unstable feature, some of which let a body give a type its meaning. A `#[cfg(test)]` module does none of it.
     pub(crate) fn whole_crate_matters(&self) -> bool {
         let known = |name: &str| MACROS.contains(&unraw(name)) || ATTRIBUTES.contains(&unraw(name));
-        self.0.iter().enumerate().any(|(i, token)| {
+        self.shown().into_iter().any(|i| {
+            let token = &self.0[i];
             if token.kind != Kind::Word {
                 return false;
             }
@@ -148,17 +198,88 @@ impl<'a> File<'a> {
             match unraw(token.text) {
                 "line" | "column" => called,
                 "caller" => i > 0 && self.is(i - 1, ":"),
-                "include" | "include_str" | "include_bytes" => !called || !self.takes_a_named_file(i + 2),
+                "include" => true,
+                "path" => self.names_a_module(i) && self.0.get(i + 2).is_none_or(|file| !file.text.ends_with(".rs\"")),
+                "include_str" | "include_bytes" => !called || !self.takes_a_named_file(i + 2),
                 // Also in a `cfg_attr`; a `cfg` writes `feature = ".."`.
                 "feature" => self.is(i + 1, "("),
                 "macro_rules" => called && self.0.get(i + 2).is_some_and(|name| known(name.text)),
                 "use" => {
                     let names = self.0[i + 1..].iter().enumerate().take_while(|(_, t)| t.text != ";");
+                    let known = |name: &str| known(name) || matches!(unraw(name), "line" | "column");
                     names.into_iter().any(|(at, t)| t.kind == Kind::Word && known(t.text) && !self.is(i + 2 + at, ":"))
                 }
                 _ => false,
             }
         })
+    }
+
+    /// Whether another crate's macro may do in this file what [`File::whole_crate_matters`] looks for, which its tokens don't
+    /// show: all of another crate's names are brought in (`use other::*`, `extern crate`), so one of them may be a macro with a standard
+    /// one's name; or a macro that is neither standard nor of this file is called where a dependent can read what it makes, such as
+    /// the line it is on. In the body of a function that isn't `const` it can't.
+    ///
+    /// Not seen: what a derive or an attribute does, and names of another crate that come by way of this one (`use crate::prelude::*`).
+    #[cfg(feature = "clippy")]
+    pub(crate) fn takes_foreign_names(&self) -> bool {
+        let shown = self.shown();
+        let declared = |by: &[&str], name: &str| {
+            shown.iter().any(|&i| self.word(i).is_some_and(|w| by.contains(&w)) && self.word(i + 1) == Some(name))
+        };
+        let defined = |name: &str| shown.iter().any(|&i| self.word(i) == Some("macro_rules") && self.word(i + 2).map(unraw) == Some(name));
+        let mut past = 0;
+        shown.iter().any(|&i| match self.word(i) {
+            Some("use") if !self.is(i + 1, "<") => {
+                let own = |first: &str| STANDARD.contains(&first) || OWN.contains(&first) || declared(&["mod", "enum"], first);
+                let glob = (i + 1..self.0.len()).take_while(|&at| !self.is(at, ";")).any(|at| self.is(at, "*"));
+                glob && !self.word(i + 1).is_some_and(own)
+            }
+            Some("extern") => self.word(i + 1) == Some("crate") && !self.word(i + 2).is_some_and(|name| STANDARD.contains(&name)),
+            Some("fn") if i >= past && self.word(i + 1).is_some() && !self.is_const(i) => {
+                if let Some(open) = self.body(i + 2, self.0.len()) {
+                    let body = open + 1..self.0[open].shut;
+                    if !body.clone().any(|at| self.word(at) == Some("impl")) {
+                        past = body.end;
+                    }
+                    // The signature is before it.
+                    return (i + 2..open).any(|at| self.opens_a_macro(at));
+                }
+                false
+            }
+            None if i >= past && self.opens_a_macro(i) => {
+                let name = unraw(self.0[i - 1].text);
+                let path = i > 1 && self.is(i - 2, ":");
+                let standard = MACROS.contains(&name) || PLACELESS.contains(&name);
+                !if path {
+                    standard && i > 3 && self.word(i - 4).is_some_and(|of| STANDARD.contains(&of))
+                } else {
+                    standard || defined(name)
+                }
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the `fn` at `at` is a `const` one.
+    #[cfg(feature = "clippy")]
+    fn is_const(&self, at: usize) -> bool {
+        let before = self.0[..at].iter().rev();
+        let mut before = before.skip_while(|t| matches!(t.text, "unsafe" | "safe" | "async" | "extern") || t.kind == Kind::Literal);
+        before.next().is_some_and(|t| t.text == "const")
+    }
+
+    /// Whether a module's file is named with `#[path]`, so that it can be anywhere.
+    #[cfg(feature = "clippy")]
+    pub(crate) fn places_modules(&self) -> bool {
+        self.shown().into_iter().any(|i| self.names_a_module(i))
+    }
+
+    /// Whether the word at `at` is the `path` of an attribute, or of a `cfg_attr`.
+    fn names_a_module(&self, at: usize) -> bool {
+        self.word(at).map(unraw) == Some("path")
+            && self.is(at + 1, "=")
+            && at > 0
+            && ["[", "(", ","].iter().any(|before| self.is(at - 1, before))
     }
 
     fn is(&self, at: usize, text: &str) -> bool {
@@ -185,7 +306,7 @@ impl<'a> File<'a> {
     }
 
     /// The items in `range`: a file's, a module's or an `impl` block's.
-    fn items(&self, range: Range<usize>, depth: usize, out: &mut Vec<(bool, String)>) {
+    fn items(&self, range: Range<usize>, depth: usize, out: &mut Found) {
         let mut at = range.start;
         while at < range.end {
             let (head, plain, test) = self.attributes(at, range.end);
@@ -200,20 +321,21 @@ impl<'a> File<'a> {
                 if let Some(open) = block {
                     let shut = self.0[open].shut;
                     if test && self.word(start) == Some("mod") {
+                        out.tests.push(at..shut + 1);
                         at = shut + 1;
                         continue;
                     }
                     if depth < MAX_DEPTH {
-                        self.keep(at..open + 1, out);
+                        self.keep(at..open + 1, &mut out.kept);
                         self.items(open + 1..shut, depth + 1, out);
-                        self.keep(shut..shut + 1, out);
+                        self.keep(shut..shut + 1, &mut out.kept);
                         at = shut + 1;
                         continue;
                     }
                 }
                 if let Some(open) = self.plain_function(start, range.end) {
-                    self.keep(at..open, out);
-                    out.push((false, BODY.to_owned()));
+                    self.keep(at..open, &mut out.kept);
+                    out.kept.push((false, BODY.to_owned()));
                     at = self.0[open].shut + 1;
                     continue;
                 }
@@ -229,7 +351,7 @@ impl<'a> File<'a> {
                     break;
                 }
             }
-            self.keep(at..end, out);
+            self.keep(at..end, &mut out.kept);
             at = end;
         }
     }
@@ -269,10 +391,10 @@ impl<'a> File<'a> {
     }
 
     /// The `{` of the body that a signature or a header from `at` leads to. `None` when it has none, or when the first one
-    /// may be a constant among generic arguments (`Buffer<{ N }>`).
+    /// may be a constant among generic arguments (`Buffer<{ N }>`), or when what is around it ends first.
     fn body(&self, mut at: usize, end: usize) -> Option<usize> {
         while at < end {
-            if self.is(at, ";") {
+            if [";", ")", "]", "}"].iter().any(|last| self.is(at, last)) {
                 return None;
             }
             if self.is(at, "{") {
@@ -534,6 +656,11 @@ mod tests {
             "const S: &str = include_str!(concat!(\"a\", \".rs\"));",
             "const S: &str = include_str!(\"lib.r\\x73\");",
             "use std::include_str as text;",
+            "use std::line as here; pub const L: u32 = here!();",
+            "include!(\"items.in\");",
+            "#[path = \"items.in\"] mod items;",
+            "#[cfg_attr(unix, path = \"items.in\")] mod items;",
+            "#[cfg(test)] mod tests {} const L: u32 = line!();",
             "#![feature(type_alias_impl_trait)]",
             "#![cfg_attr(nightly, feature(impl_trait_in_assoc_type))]",
             "#![r#feature(type_alias_impl_trait)]",
@@ -553,8 +680,65 @@ mod tests {
             "let line = 1; let column = line; caller(line);",
             "#[cfg(feature = \"a\")] fn f() { vec![1]; }",
             "macro_rules! mine { () => {} }",
+            "#[path = \"other/items.rs\"] mod items; fn f(path: &str) { let path = \"a\"; }",
+            "#[cfg(test)] mod tests { use other::test; const L: u32 = line!(); }",
         ] {
             assert!(!matters(text), "{text}");
+        }
+    }
+
+    #[cfg(feature = "clippy")]
+    #[test]
+    fn names_from_another_crate_may_be_any_macro() {
+        let foreign = |text: &str| File::read(text).expect(text).takes_foreign_names();
+        for text in [
+            "use other::*;",
+            "use ::other::prelude::*; mod other {}",
+            "use {other::*, std::fmt};",
+            "fn f() { use other::{a, b::*}; }",
+            "#[macro_use] extern crate other;",
+            "const L: u32 = here!();",
+            "const L: u32 = other::vec![];",
+            "const L: u32 = r#here!();",
+            "impl S { const L: u32 = here!(); }",
+            "impl<T> S<T> { fn f() {} const L: u32 = here!(); }",
+            "other::items! { fn f() {} }",
+            "const fn f() -> u32 { here!() }",
+            "const unsafe extern \"C\" fn f() -> u32 { here!() }",
+            "fn f(a: [u8; here!()]) {}",
+            "fn f() { impl S { const L: u32 = here!(); } }",
+            "macro_rules! mine { () => { $crate::other::here!() } }",
+            "trait T { fn f(); } const L: u32 = here!();",
+            "m!(fn f) ; const L: u32 = here!();",
+            "#[cfg(test)] mod tests {} use other::*;",
+        ] {
+            assert!(foreign(text), "{text}");
+        }
+        for text in [
+            "use std::io::prelude::*; use super::*; use crate::a::*; use self::b::*;",
+            "mod more; pub use more::*; enum E { A } use E::*;",
+            "fn f<'a>() -> impl Sized + use<'a> { a * b }",
+            "extern crate alloc; extern \"C\" { fn f(); }",
+            "fn f() { other::info!(\"a\"); } async fn g<T>() { here!() }",
+            "impl<T> S<T> { fn f() { here!() } }",
+            "const S: &str = concat!(\"a\", std::stringify!(b)); const B: &[u8] = include_bytes!(\"a.bin\");",
+            "macro_rules! mine { ($a:expr) => { $a } } const N: u8 = mine!(1);",
+            "std::thread_local! { static N: u8 = 1; }",
+            "#[cfg(test)] mod tests { use other::prelude::*; const L: u32 = here!(); }",
+        ] {
+            assert!(!foreign(text), "{text}");
+        }
+    }
+
+    #[cfg(feature = "clippy")]
+    #[test]
+    fn an_interfaces_bytes_differ_as_it_does() {
+        let bytes = |text: &str| File::read(text).expect(text).interface().bytes();
+        assert_eq!(bytes("fn f() { a(); }"), bytes("fn f() { b(); } // c"));
+        for (a, b) in
+            [("fn f() {}", "fn g() {}"), ("m!(a b);", "m!(ab);"), ("m!(a - b);", "m!(a -b);"), ("m!(\"a\" b);", "m!(\"a\\\" b\");")]
+        {
+            assert_ne!(bytes(a), bytes(b), "{a}");
         }
     }
 

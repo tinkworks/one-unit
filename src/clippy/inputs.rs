@@ -9,6 +9,7 @@ use std::rc::Rc;
 use anyhow::Context as _;
 
 use super::Set;
+use crate::interface::File;
 use crate::sha256;
 
 /// The files that configure cargo and rustc, in every directory from the workspace's up.
@@ -60,6 +61,11 @@ const PLATFORM_WORDS: &[&str] = &["unix", "windows", "arch", "asm", "extern", "g
 /// package that has the word `std` too: nothing of them is in the prelude.
 const STD_WORDS: &[&str] = &["env", "ffi", "fs", "io", "net", "os", "path", "process", "sync", "thread", "time"];
 
+/// Whether rustflags with this text may have `--cfg test` or an unstable flag. Wide on purpose.
+fn opens(flags: &str) -> bool {
+    flags.contains("cfg") && flags.contains("test") || flags.contains("-Z") || flags.contains('@')
+}
+
 /// Whether a manifest has a table for some targets only (`[target.'cfg(..)'.dependencies]`), however it is written.
 fn names_target(manifest: &str) -> bool {
     manifest.lines().any(|line| {
@@ -90,9 +96,33 @@ pub(super) struct Source {
     pub cargo_lints: bool,
     /// Whether the manifest has a table for some targets only.
     target_tables: bool,
+    rust: Rust,
 }
 
+/// What the package's Rust files show to a crate that uses it.
+#[derive(Default)]
+struct Rust {
+    /// As [`Source::digest`], but of a Rust file only what a dependent's check can see.
+    interface: [u8; 32],
+    /// Whether a dependent may see more than that, for a file of the package, and for one in [`ASIDE`].
+    open: bool,
+    open_aside: bool,
+    /// Whether a module's file is named with `#[path]`.
+    places_modules: bool,
+}
+
+/// Directories of a package that a library in `src` has no module in, unless a `#[path]` leads there.
+const ASIDE: &[&str] = &["benches", "examples", "tests"];
+
 impl Source {
+    /// What a crate that uses the package's library, which starts at the file `src`, can see of it when it is checked. `None` when that
+    /// can't be told from the package's whole source.
+    pub(super) fn seen(&self, dir: &Path, src: &Path) -> Option<&[u8; 32]> {
+        let apart = !self.rust.places_modules && src.starts_with(dir.join("src"));
+        let closed = !self.rust.open && (apart || !self.rust.open_aside) && src.extension().is_some_and(|e| e == "rs");
+        closed.then_some(&self.rust.interface)
+    }
+
     /// Whether the package's own source can mean something else on another platform. Wide on purpose, as
     /// [`Source::sensitive`] is.
     pub(super) fn platform(&self) -> bool {
@@ -131,6 +161,18 @@ impl Source {
     }
 }
 
+impl Rust {
+    /// The interface of a Rust file, for `interface`; `None` when its bytes are to be in it.
+    fn read(&mut self, path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+        let file = std::str::from_utf8(bytes).ok().and_then(File::read);
+        let open = file.as_ref().is_none_or(|f| f.whole_crate_matters() || f.takes_foreign_names());
+        self.places_modules |= file.as_ref().is_some_and(File::places_modules);
+        let aside = path.components().next().is_some_and(|first| ASIDE.iter().any(|dir| first.as_os_str() == *dir));
+        *(if aside { &mut self.open_aside } else { &mut self.open }) |= open;
+        Some(file?.interface().bytes())
+    }
+}
+
 /// Reads path packages' directories once each.
 pub(super) struct Sources {
     /// Directories that are no source of the package above them: the other path packages' and cargo's target
@@ -159,17 +201,19 @@ impl Sources {
         if let Some(read) = self.read.get(dir) {
             return Ok(read.clone());
         }
-        let mut ctx = digest();
+        let mut ctx = [digest(), digest()];
         let mut source = Source::default();
         let root = dir.canonicalize().with_context(|| format!("reading {}", dir.display()))?;
         self.walk(&root, &root, &mut ctx, &mut source).with_context(|| format!("reading {}", dir.display()))?;
-        source.digest = finish(ctx);
+        let [whole, interface] = ctx;
+        (source.digest, source.rust.interface) = (finish(whole), finish(interface));
         let source = Rc::new(source);
         self.read.insert(dir.to_path_buf(), source.clone());
         Ok(source)
     }
 
-    fn walk(&self, root: &Path, dir: &Path, ctx: &mut Digest, source: &mut Source) -> anyhow::Result<()> {
+    /// `ctx` is for [`Source::digest`] and [`Rust::interface`].
+    fn walk(&self, root: &Path, dir: &Path, ctx: &mut [Digest; 2], source: &mut Source) -> anyhow::Result<()> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
         entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
@@ -181,10 +225,16 @@ impl Sources {
                 }
                 continue;
             }
-            feed(ctx, path.strip_prefix(root).unwrap_or(&path).as_os_str().as_encoded_bytes());
+            let name = path.strip_prefix(root).unwrap_or(&path);
+            for ctx in ctx.iter_mut() {
+                feed(ctx, name.as_os_str().as_encoded_bytes());
+            }
             let mut file = path.clone();
             if kind.is_symlink() {
-                feed(ctx, std::fs::read_link(&path)?.as_os_str().as_encoded_bytes());
+                let to = std::fs::read_link(&path)?;
+                for ctx in ctx.iter_mut() {
+                    feed(ctx, to.as_os_str().as_encoded_bytes());
+                }
                 // A link to a file is read as the file. Below a link to a directory nothing is in the key.
                 match path.canonicalize() {
                     Ok(to) => file = to,
@@ -192,10 +242,16 @@ impl Sources {
                 }
             }
             if !file.is_file() {
+                // Modules below a link to a directory can be in one of `ASIDE`.
+                source.rust.open |= file.is_dir();
                 continue;
             }
             let bytes = std::fs::read(&file)?;
-            ctx.update(&sha256::digest(&bytes));
+            let whole = sha256::digest(&bytes);
+            let interface = path.extension().is_some_and(|e| e == "rs").then(|| source.rust.read(name, &bytes)).flatten();
+            ctx[0].update(&whole);
+            ctx[1].update(if interface.is_some() { b"\x01" } else { b"\x02" });
+            ctx[1].update(&interface.map_or(whole, |bytes| sha256::digest(&bytes)));
             source.text(&path, &bytes);
             source.files.insert(file);
         }
@@ -267,6 +323,9 @@ pub(super) struct Base {
     downloads: Vec<PathBuf>,
     /// Flags that a set's `--cfg`s can replace, or that go by the target: no crate is the same in two sets that differ in those.
     pub sensitive: bool,
+    /// Flags that can build a dependency with its `#[cfg(test)]` modules, or turn on what gives a function's body a meaning
+    /// for others.
+    pub opens: bool,
     /// Why no crate can have a stamp.
     pub unprovable: Option<&'static str>,
     /// What it was made from, to make it again.
@@ -295,6 +354,7 @@ impl Base {
             feed(&mut ctx, name);
             feed(&mut ctx, value);
             base.sensitive |= name.ends_with("RUSTFLAGS");
+            base.opens |= name.ends_with("RUSTFLAGS") && opens(value);
             base.unprovable = base.unprovable.or_else(|| cargo_lints(value, false).then_some(READS_METADATA));
         }
         let home = set
@@ -323,6 +383,7 @@ impl Base {
         for (name, text) in &configuration {
             let cargo_config = name.starts_with(".cargo");
             base.sensitive |= cargo_config && text.contains("rustflags");
+            base.opens |= text.contains("rustflags") && opens(text);
             if cargo_lints(text, *name == "Cargo.toml") {
                 base.unprovable = Some(READS_METADATA);
             } else if cargo_config && text.lines().any(|l| l.trim_start().trim_start_matches(['"', '\'']).starts_with("include")) {
@@ -539,6 +600,36 @@ mod tests {
             assert!(sensitive(text), "{text}");
         }
         assert!(!sensitive("use std::fs;\n#[cfg(feature = \"x\")]\npub fn f(x: &[u8]) -> usize { x.len() }"));
+    }
+
+    #[test]
+    fn what_a_dependent_sees_of_a_package_goes_by_all_its_files() {
+        let (dir, lib) = (Path::new("/w/p"), Path::new("/w/p/src/lib.rs"));
+        let sees = |files: &[(&str, &str)], src: &Path| {
+            let mut source = Source::default();
+            for (name, text) in files {
+                source.rust.read(Path::new(name), text.as_bytes());
+            }
+            source.seen(dir, src).is_some()
+        };
+        let plain = ("src/lib.rs", "pub fn f() {}");
+        let line = "const L: u32 = line!();";
+        assert!(sees(&[plain], lib));
+        for open in [line, "use other::*;", "not \" rust"] {
+            assert!(!sees(&[plain, ("src/a.rs", open)], lib), "{open}");
+            assert!(sees(&[plain, ("tests/a.rs", open)], lib), "{open}");
+            assert!(!sees(&[plain, ("tests/a.rs", open)], Path::new("/w/p/lib.rs")), "its `mod tests` is there: {open}");
+            assert!(!sees(&[("src/lib.rs", "#[path = \"../tests/a.rs\"] mod a;"), ("tests/a.rs", open)], lib), "{open}");
+        }
+        assert!(!sees(&[plain], Path::new("/w/p/src/lib.txt")), "it isn't scanned");
+    }
+
+    #[test]
+    fn flags_that_change_what_a_dependent_sees_are_told() {
+        for flags in ["--cfg test", "--cfg=test", "-Zcrate-attr=feature(x)", "@flags"] {
+            assert!(opens(flags), "{flags}");
+        }
+        assert!(!opens("-C link-arg=-s --cfg special"));
     }
 
     #[test]

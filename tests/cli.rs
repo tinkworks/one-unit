@@ -5853,7 +5853,7 @@ fn clippy_affected_lints_again_what_a_stamp_cant_answer_for() {
     ws.write("app/src/lib.rs", "pub fn run() -> u32 {\n    base::answer() + 1\n}\n");
     settled(1, 1, "app changed");
     ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    44\n}\n");
-    settled(2, 0, "what app uses changed");
+    settled(1, 1, "a body that app can't see changed");
     ws.write("clippy.toml", "too-many-arguments-threshold = 1\n");
     ws.write("app/src/lib.rs", "pub fn run(a: u32, b: u32) -> u32 {\n    base::answer() + a + b\n}\n");
     let (code, _, err) = run();
@@ -5872,6 +5872,85 @@ fn clippy_affected_lints_again_what_a_stamp_cant_answer_for() {
     ws.write("app/build.rs", "fn main() {\n    println!(\"cargo::rerun-if-changed=build.rs\");\n}\n");
     settled(1, 0, "a build script");
     settled(1, 0, "a build script, again");
+}
+
+/// A set's crate isn't linted again for what its lint can't see of the crates it uses.
+#[test]
+fn clippy_affected_stops_at_a_crate_that_cant_see_what_changed_below_it() {
+    let ws = Ws::new("clippy-interface");
+    ws.write("lone/Cargo.toml", &package("lone", "[dependencies]\napp = { path = \"../app\" }\n"));
+    ws.lock();
+    clippy_sets(&ws, &[("host", "")]);
+    let base = |text: &str| ws.write("base/src/lib.rs", text);
+    let settled = |counts: [usize; 3], why: &str| {
+        let (code, err) = ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+        assert_eq!((code, set_counts(&err)), (Some(0), vec![counts]), "{why}: {err}");
+    };
+    base("pub fn answer() -> u32 {\n    43\n}\n");
+    settled([3, 0, 0], "new");
+    base("pub fn answer() -> u32 {\n    // Why.\n    44\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn answers() {}\n}\n");
+    settled([1, 2, 0], "a body, a comment and a test");
+    settled([0, 3, 0], "as it was");
+    base("pub fn answer() -> u32 {\n    44\n}\n\npub fn more() {}\n");
+    settled([3, 0, 0], "a new item");
+    base("pub fn answer() -> u32 {\n    45\n}\n\npub const fn more() {}\n");
+    settled([3, 0, 0], "a signature");
+    ws.write("app/src/lib.rs", "pub fn run() -> u32 {\n    base::answer() + 1\n}\n");
+    base("pub fn answer() -> u32 {\n    46\n}\n\npub const fn more() {}\n");
+    settled([2, 1, 0], "bodies in both");
+    base("pub fn answer() -> u32 {\n    47\n}\n\npub const LINE: u32 = line!();\n");
+    settled([3, 0, 0], "it can tell a line");
+    base("// Moved.\npub fn answer() -> u32 {\n    47\n}\n\npub const LINE: u32 = line!();\n");
+    settled([3, 0, 0], "a comment above that line");
+
+    // A body that doesn't compile fails there, whatever the others passed with.
+    base("pub fn answer() -> u32 {\n    47\n}\n");
+    settled([2, 1, 0], "lone passed with this in view, before app's own body changed");
+    base("pub fn answer() -> u32 {\n    \"47\"\n}\n");
+    let (code, err) = ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+    assert_eq!((code, set_counts(&err)), (Some(1), vec![[1, 2, 0]]), "{err}");
+    assert!(last(&err).starts_with("one-unit: FAILED: clippy --affected main: base (set `host`) ("), "{err}");
+}
+
+/// The set for `fuzz` builds `base` with a feature that no other set has, and doesn't lint it: only `fuzz` can say that it compiles.
+#[test]
+fn clippy_affected_lints_a_crate_again_when_nothing_else_compiles_what_it_uses_so() {
+    let ws = Ws::new("clippy-interface-elsewhere");
+    ws.write("base/Cargo.toml", &package("base", "[features]\nextra = []\n"));
+    let uses = "[dependencies]\nbase = { path = \"../base\", features = [\"extra\"] }\n";
+    ws.write("fuzz/Cargo.toml", &format!("{}\n[workspace]\n", package("fuzz", uses)));
+    ws.write("fuzz/src/lib.rs", "pub fn fuzz() -> u32 {\n    base::answer()\n}\n");
+    let lock = "version = 4\n\n[[package]]\nname = \"base\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"fuzz\"\nversion = \"0.0.0\"\ndependencies = [\n \"base\",\n]\n";
+    ws.write("fuzz/Cargo.lock", lock);
+    clippy_sets(&ws, &[("host", ""), ("fuzz", "workspace = \"fuzz\"")]);
+    let run = || ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+    let body = |text: &str| ws.write("base/src/lib.rs", &format!("pub fn answer() -> u32 {{\n    {text}\n}}\n"));
+    body("43");
+    let (code, err) = run();
+    assert_eq!((code, set_counts(&err)), (Some(0), vec![[2, 0, 0], [1, 0, 0]]), "{err}");
+    body("if cfg!(feature = \"extra\") { 1 } else { 2 }");
+    let (code, err) = run();
+    assert_eq!((code, set_counts(&err)), (Some(0), vec![[1, 1, 0], [1, 0, 0]]), "{err}");
+    body("#[cfg(feature = \"extra\")]\n    return \"1\";\n    #[cfg(not(feature = \"extra\"))]\n    2");
+    let (code, err) = run();
+    assert_eq!((code, set_counts(&err)), (Some(1), vec![[1, 1, 0], [1, 0, 0]]), "{err}");
+}
+
+/// A stamp names the files that were read then. A module of the tests of what is below isn't seen, so it says nothing of now.
+#[test]
+fn clippy_affected_takes_no_file_of_a_changed_crate_from_another_crates_stamp() {
+    let ws = Ws::new("clippy-interface-files");
+    clippy_sets(&ws, &[("host", "")]);
+    let run = || ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+    let lib = |tests: &str| format!("pub fn answer() -> u32 {{\n    43\n}}\n\n#[cfg(test)]\nmod tests {{\n    {tests}\n}}\n");
+    ws.write("base/src/lib.rs", &lib("mod more;"));
+    ws.write("base/src/tests/more.rs", "");
+    let (code, err) = run();
+    assert_eq!((code, set_counts(&err)), (Some(0), vec![[2, 0, 0]]), "{err}");
+    ws.write("base/src/lib.rs", &lib(""));
+    let (code, err) = run();
+    assert_eq!((code, set_counts(&err)), (Some(125), vec![[1, 1, 0]]), "{err}");
+    assert!(last(&err).contains("base/src/tests/more.rs changed and no set compiled it"), "{err}");
 }
 
 #[test]

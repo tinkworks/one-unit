@@ -13,15 +13,16 @@ Runs one test, or lints one crate, and says whether it passed.
 - `src/cfg.rs`: `cfg` predicates and their value on a target (`Target`: macOS on Apple silicon, Linux on x86-64 and Arm,
   Windows on x86-64). No I/O.
 - `src/clippy.rs`: `clippy --affected`'s engine, in the library for mek (feature `clippy`): the lints of each target and feature
-  set, a crate once per key. `clippy/inputs.rs` is what a key holds, `clippy/cfgflags.rs` how a set's `--cfg` reaches every unit,
-  `clippy/sets.rs` the sets in the manifest. A key that leaves out an input is a wrong pass: when in doubt, put it in.
+  set, a crate once per key, and not again for a change below it that it can't see. `clippy/inputs.rs` is what a key holds,
+  `clippy/cfgflags.rs` how a set's `--cfg` reaches every unit, `clippy/sets.rs` the sets in the manifest. A key that leaves out an
+  input is a wrong pass: when in doubt, put it in.
 - `src/platforms.rs`: which crates of a workspace can behave differently on one target than on another, from their
   manifests and a token scan of their sources (`Source`, kept by the caller). No I/O.
 - `src/named.rs`: which paths a Rust file writes, where rustc reads them from, and whether one leads to a given file. No I/O.
 - `src/readers.rs`: who reads a changed file from another crate's directory or through a symlink, for `affected`.
 - `src/reach.rs`: which crates a change reaches, from `Cargo.lock`, where each package by path is and, for
   `reach_reading`, its manifest's `reads`. `reach_lints` stops at a change its users can't see. No I/O.
-- `src/interface.rs`: what of a Rust file a dependent's check can see, by a token scan, for `reach_lints`. No I/O.
+- `src/interface.rs`: what of a Rust file a dependent's check can see, by a token scan, for `reach_lints` and `clippy`'s keys. No I/O.
 - `src/flags.rs`: the packages and features that cargo's arguments ask for, and whether the manifests have those
   features (`cargo metadata`). No I/O.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.
