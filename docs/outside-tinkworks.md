@@ -102,10 +102,37 @@ test with the whole fix.
 
 The numbers are exit codes: 1 is a failed test, 0 a pass.
 
+## A second run, with bat and nushell
+
+Another run the same day, on a VM of the same kind, with one-unit at 1a34be8 (0.3.8, after #110) and Rust 1.100.1, or the 1.98.1 that
+nushell pins. It adds two repositories, and has fd, rustls and gitoxide again:
+
+- [sharkdp/bat](https://github.com/sharkdp/bat): a single crate with a build script, 100 commits after 46eacfbb up to 61398f03.
+- [nushell/nushell](https://github.com/nushell/nushell): 46 crates, 100 commits after 7876fb9f0 up to c1634abbd. These are the last 100 with a
+  git dependency in `Cargo.lock`, not the newest.
+
+| Repository | Left out, median | Not tested, median | Can't tell (125) | Median time | Slowest |
+| --- | --- | --- | --- | --- | --- |
+| bat | 0% | 0% | 1 | 0.19 s | 0.43 s |
+| nushell | 22% | 85% | 1 | 0.76 s | 1.80 s |
+
+- **No wrong pass was found in nushell, by a weaker check:** its whole suite ran at every 20th commit only, and no test began to fail between two
+  of them. A break that was repaired in between isn't seen. bat has nothing to leave out.
+- **About half of the crates tested in nushell** were there because something in them is called `glob`
+  ([#112](https://github.com/tinkworks/one-unit/issues/112)). At 5de02f8, with that fixed, 87% are not tested.
+- **Real runs depend on the Rust version.** With 1.100.1, 34 of 40 commits of rustls and 4 of 10 of gitoxide passed, so the old warnings of
+  [the runs above](#a-real-run) didn't stop them. In fd it was the other way round: 15 of 100 failed on a lint. bat passed 97 of 100, and the
+  other 3 were 125. nushell passed 0 of 5, on 5 tests that fail here at every commit.
+- **`test`** was right in both: 1 before the fix and 0 with it, for bat's 6b7153e09
+  (`bat::integration_tests help_with_force_colorization_when_piped`) and nushell's e47fbe615
+  (`nu-parser::test_parser signature_dangling_type_colon::case_1_bracket`).
+
 ## What was filed
 
 | Issue | Kind |
 | --- | --- |
+| [#112](https://github.com/tinkworks/one-unit/issues/112) | too wide: anything called `glob` (fixed) |
+| [#113](https://github.com/tinkworks/one-unit/issues/113) | 125 for every deleted file in gitoxide, for one include in a macro (fixed in part) |
 | [#114](https://github.com/tinkworks/one-unit/issues/114) | wrong pass: a lockfile that git ignores |
 | [#116](https://github.com/tinkworks/one-unit/issues/116) | one old warning fails every change |
 | [#118](https://github.com/tinkworks/one-unit/issues/118) | too wide: gitoxide since #110 |
