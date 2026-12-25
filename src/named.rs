@@ -92,7 +92,7 @@ pub struct Named {
 /// The variables in which cargo gives a crate the path of a file that its manifest names.
 pub const GIVEN: [&str; 2] = ["CARGO_PKG_README", "CARGO_PKG_LICENSE_FILE"];
 
-/// What code that lists a directory has in it.
+/// What code that lists a directory has in it. Not each `glob` is one: `Text::globs`.
 pub const LISTS: [&str; 5] = ["read_dir", "WalkDir", "WalkBuilder", "glob", "globwalk"];
 
 /// Where a file is, `/` between the parts: its directory and its package's.
@@ -486,10 +486,15 @@ impl Named {
         named.climbs = ["parent", "ancestors", "pop"].into_iter().any(calls);
 
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
-        let lists: Vec<usize> = LISTS.iter().flat_map(|name| platforms::words(code, name).into_iter().map(|at| at + name.len())).collect();
+        let ends = |name: &str| -> Vec<usize> {
+            let found = if name == "glob" { text.globs() } else { platforms::words(code, name) };
+            found.into_iter().map(|at| at + name.len()).collect()
+        };
+        let lists: Vec<(&str, usize)> = LISTS.iter().flat_map(|name| ends(name).into_iter().map(|end| (*name, end))).collect();
         named.lists = !lists.is_empty();
         // To the others a `*` is a name like any.
-        let globs = ["glob", "globwalk"].iter().any(|name| !platforms::words(code, name).is_empty());
+        let globs = lists.iter().any(|(name, _)| matches!(*name, "glob" | "globwalk"));
+        let lists = lists.into_iter().map(|(_, end)| end).collect();
         let listing = text.brackets(lists);
         let macros = own_macros(code);
         for (&quote, call) in text.quotes.iter().zip(text.calls()) {
@@ -847,6 +852,26 @@ fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
+/// The identifier that `code` ends in, or `""`.
+fn last_ident(code: &[u8]) -> &str {
+    let start = code.iter().rposition(|&b| !is_word(b)).map_or(0, |p| p + 1);
+    ident(code, start)
+}
+
+/// Whether a path that starts with `before` goes on in a type: `Value::`, `<T>::`. Not a macro's `$Name::`, nor one of
+/// `modules`.
+fn of_type(before: &[u8], modules: &BTreeSet<&str>) -> bool {
+    let Some(path) = before.strip_suffix(b"::") else { return false };
+    // In `=> ::glob` the path starts there.
+    if path.ends_with(b">") {
+        return !path.ends_with(b"=>");
+    }
+    let path = path.trim_ascii_end();
+    let name = last_ident(path);
+    let start = path[..path.len() - name.len()].trim_ascii_end();
+    name.starts_with(|c: char| c.is_ascii_uppercase()) && !start.ends_with(b"$") && !modules.contains(name)
+}
+
 /// Attributes of one item that are looked at on each side of a `#[path]`.
 const MAX_ATTRIBUTES: usize = 32;
 
@@ -904,6 +929,50 @@ impl Text {
             return false;
         }
         call.is_none_or(|call| call < nearest.open)
+    }
+
+    /// Where a `glob` is that can be the function of the `glob` crate, a re-export of it, or the crate. In doubt it is one.
+    fn globs(&self) -> Vec<usize> {
+        let code = &self.code[..];
+        let mut found = platforms::words(code, "glob");
+        if found.is_empty() {
+            return found;
+        }
+        // By one of these names a module can look like a type: `use glob as Files;`.
+        let named = |word: &str| -> Vec<&str> {
+            let name = |at: usize| mod_name(code, skip_space(code, at + word.len())).0;
+            platforms::words(code, word).into_iter().map(name).collect()
+        };
+        let modules: BTreeSet<&str> = ["as", "mod"].into_iter().flat_map(named).collect();
+        found.retain(|&at| {
+            let before = code[..at].trim_ascii_end();
+            // `x.glob()`, but not `..glob()`.
+            let is_method = before.ends_with(b".") && !before.ends_with(b"..");
+            let is_declared = matches!(last_ident(before), "fn" | "mod");
+            !is_method && !is_declared && self.goes_on_to_glob(at + "glob".len()).unwrap_or_else(|| !of_type(before, &modules))
+        });
+        found
+    }
+
+    /// Whether a path that goes on at `at`, after a `glob`, can lead to `glob_with`. A `glob` in it is looked at by itself. None
+    /// if the path ends there.
+    fn goes_on_to_glob(&self, mut at: usize) -> Option<bool> {
+        let code = &self.code[..];
+        let mut goes_on = None;
+        loop {
+            let colons = skip_space(code, at);
+            if !code[colons..].starts_with(b"::") {
+                return goes_on;
+            }
+            let start = skip_space(code, colons + 2);
+            let (name, len) = mod_name(code, start);
+            // A `{`, a `*`, a macro's `$name`: it can be there.
+            if matches!(name, "" | "glob_with") {
+                return Some(true);
+            }
+            goes_on = Some(false);
+            at = start + len;
+        }
     }
 
     /// The brackets after each of these names, which end there, also those of `WalkDir::new(...)`: sorted, and each with the
@@ -1094,6 +1163,62 @@ mod tests {
             targets.add("/w/a/d/x.txt", "/w/a", false);
             let found = Named::of(code).leads(Place { dir: "/w/tests", package: "/w" }, &targets);
             assert_eq!(found.get(&0).copied(), answer, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_glob_that_cant_be_the_crates_function_lists_nothing() {
+        // Goes up, so that any code that lists directories leads to the file.
+        let of = |code: &str| leads(&format!("{code} fn up() {{ v.pop(); read(\"../*/x.txt\"); }}"), "a/x.txt");
+        for code in [
+            // A method.
+            "fn a() { set.glob(\"q\"); }",
+            "fn a() { set\n    // One.\n    .glob(\"q\"); }",
+            "fn a() { set.glob::<u8>(\"q\"); }",
+            // An associated function of a type.
+            "fn a() { Value::glob(\"q\"); }",
+            "fn a() { super::Value::glob(\"q\"); }",
+            "fn a() { Self :: glob(\"q\"); }",
+            "fn a() { <T as Make>::glob(\"q\"); }",
+            "fn a() { Set::<u8>::glob(\"q\"); }",
+            "fn a() { all.map(Value::glob); }",
+            // Where one is declared.
+            "impl Value { pub fn glob(_: &str) -> Self { Value } }",
+            "pub mod glob;",
+            // A module in a longer path.
+            "fn a() { glob::pattern::Case; }",
+            "fn a() { crate::glob::parse(\"q\"); }",
+            "use glob::Pattern;",
+        ] {
+            assert_eq!(of(code), None, "{code}");
+        }
+        for code in [
+            "fn a() { glob::glob(\"q\"); }",
+            "fn a() { ::glob::glob(\"q\"); }",
+            "fn a() { match b { _ => ::glob::glob(\"q\") } }",
+            "fn a() { match b { _ =>::glob(\"q\") } }",
+            "fn a() { [..glob(\"q\")]; }",
+            "use glob::glob;",
+            "use glob::{MatchOptions, glob_with};",
+            "use {glob::*, std::fs};",
+            "use glob as files;",
+            "extern crate glob;",
+            "fn a() { glob::glob_with(\"q\", options); }",
+            "fn a() { glob :: r#glob_with(\"q\", options); }",
+            "fn a() { crate::glob::sync::glob_with(\"q\", options); }",
+            // A re-export.
+            "fn a() { nu_glob::glob(\"q\"); }",
+            "fn a() { util::glob::glob(\"q\"); }",
+            "fn a() { all.map(util::glob); }",
+            // A macro that lists files.
+            "fn a() { insta::glob!(\"q\", |path| {}); }",
+            "macro_rules! m { ($M:ident) => { $M::glob(\"q\") }; }",
+            "macro_rules! m { ($f:ident) => { glob::$f(\"q\") }; }",
+            // A module that is named as a type is.
+            "use util as Util; fn a() { Util::glob(\"q\"); }",
+            "fn a() { Value::glob(\"q\"); glob::glob(\"q\"); }",
+        ] {
+            assert_eq!(of(code), Some(Leads::Text), "{code}");
         }
     }
 

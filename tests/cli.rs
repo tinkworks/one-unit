@@ -1761,6 +1761,27 @@ fn affected_tests_who_puts_the_path_of_a_changed_file_together_or_lists_its_dire
     }
 }
 
+/// Code with a function of its own that is called `glob`, and that goes up, doesn't list the directories of other crates.
+#[test]
+fn affected_takes_no_function_of_a_type_for_the_glob_crates() {
+    let ws = Ws::new("own-glob");
+    let code = |name: &str| {
+        format!(
+            "pub struct Value;\nimpl Value {{\n    pub fn {name}(_: &str) -> Self {{\n        Value\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    \
+             #[test]\n    fn up() {{\n        let mut v = vec![\"base\"];\n        v.pop();\n        super::Value::{name}(\"base\");\n    }}\n}}\n"
+        )
+    };
+    for (name, reads) in [("glob", false), ("read_dir", true)] {
+        ws.write("lone/src/lib.rs", &code(name));
+        ws.commit(name);
+        ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n");
+        let (code, out, err) = ws.plan(".", &["HEAD"], &[]);
+        assert!(out.contains("test base: base/src/lib.rs changed"), "{name}: {code:?} {out}{err}");
+        assert_eq!(out.contains("lone"), reads, "{name}: {out}{err}");
+        ws.reset();
+    }
+}
+
 /// A package at the root has its members' files below it, so its code needn't go up to them.
 #[test]
 fn affected_tests_a_root_package_that_puts_the_path_of_a_members_file_together_or_lists_its_own_directory() {
