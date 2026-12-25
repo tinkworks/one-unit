@@ -279,15 +279,18 @@ A changed file that no step covers is never a pass. If the steps pass and one of
 
   An include is among a macro's tokens when its name is anywhere in a macro call's
   brackets, in a `macro_rules!` or in an attribute other than `#[doc]`, whatever is next to it. A variable of that
-  name there counts too, and so does a whole `include_str!("x")` in a call's brackets. If such a file also has a `$` in
+  name there counts too, and so does a whole `include_str!("x")` in a call's brackets, but not in those of a standard macro that
+  hands its arguments on as they are (`assert_eq!`, `concat!`, `format!`, `vec!` and the like), unless the file has that macro's
+  name without a `!` after it, as in `use other::assert_eq`. If such a file also has a `$` in
   its code, as each `macro_rules!` with an argument has, it may name any file. A whole include that the body of a
   `macro_rules!` writes itself is read as one outside a macro: a `$` in its path may be anything, one elsewhere in the
   file doesn't matter. A name that a private `use` gives an include
   (`use std::include_str as inc;`) counts in every file whose nearest `Cargo.toml` above is the same, and in the files that
   one of those takes from another crate's directory. A crate that reads
   such a file as [below](#files-of-another-crate) is linted too, so an include that is compiled fails there. Not seen,
-  when a `cfg` turns the code off: a `concat!` that another file of the crate defines, a path that a procedural macro makes or
-  that a macro puts together with `concat!` for an include it is handed, a module that a macro declares in a build script, and
+  when a `cfg` turns the code off: a `concat!` or another of those standard macros that another file of the crate defines
+  or a `use other::*` brings, a path that a procedural macro makes or that a macro puts together with `concat!` for an include
+  it is handed, a module that a macro declares in a build script, and
   the build script of a crate that cargo didn't load when its manifest spells `build` in a rarer way (in an inline `package`
   table, or with an escape).
 - a file of another crate that an include, a `#[path]` or a manifest names, when rustc didn't read it for that crate (not when a
