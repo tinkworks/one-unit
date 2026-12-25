@@ -79,8 +79,7 @@ pub struct Named {
     any_code: bool,
     /// The parts of each string that can be a path.
     parts: BTreeSet<String>,
-    /// The parts of each such string in their order, without what it takes back itself, and cut at each part that has a variable
-    /// or a wildcard in it.
+    /// The parts of each such string in their order: [`runs`].
     runs: BTreeSet<Vec<String>>,
     /// How far up the strings go that have only `..`s, and whether one is in the brackets of a call that lists a directory.
     ups: BTreeSet<(usize, bool)>,
@@ -253,6 +252,28 @@ fn walk(path: &str) -> (usize, Vec<String>) {
         }
     }
     (up, tail)
+}
+
+/// The directories that `path` goes through, each as the parts that lead there: all of it, and what a `..` in it takes back. One
+/// more starts after each part that may have a variable or a wildcard in it, which can stand for any directories, or be a name.
+fn runs(path: &str) -> BTreeSet<Vec<String>> {
+    let (mut runs, mut tail) = (BTreeSet::new(), Vec::new());
+    let mut add = |tail: &[String]| {
+        let starts = (0..tail.len()).filter(|&i| i == 0 || tail[i - 1].contains(['{', '*', '?', '[', '$']));
+        runs.extend(starts.map(|i| tail[i..].to_vec()));
+    };
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                add(&tail);
+                tail.pop();
+            }
+            part => tail.push(part.to_owned()),
+        }
+    }
+    add(&tail);
+    runs
 }
 
 /// How many directories up a path goes that has a wildcard of a glob, and the parts before the one with the first. After a
@@ -518,8 +539,7 @@ impl Named {
                 let (up, tail) = walk(&string);
                 named.globs.extend(before_wildcard(&string).filter(|_| globs));
                 named.parts.extend(string.split(['/', '\\']).filter(|p| !matches!(*p, "" | "." | "..")).map(str::to_owned));
-                let runs = tail.split(|part| part.contains(['{', '*', '?', '[', '$'])).filter(|run| !run.is_empty());
-                named.runs.extend(runs.map(<[String]>::to_vec));
+                named.runs.extend(runs(&string));
                 if up > 0 && tail.is_empty() {
                     let before = listing.partition_point(|&(open, _)| open < quote.0);
                     named.ups.insert((up, before.checked_sub(1).is_some_and(|last| quote.0 < listing[last].1)));
@@ -1143,6 +1163,10 @@ mod tests {
             ("fn a() { let top = dir.join(\"..\"); read_dir(top.join(\"c/../a\")); }", "a/d/x.txt", lists),
             ("fn a() { let top = dir.join(\"..\"); read_dir(format!(\"{top}/a/{name}\")); }", "a/d/x.txt", lists),
             ("fn a() { read_dir(dir.join(\"..\").join(\"a/y.txt\").parent().unwrap()); }", "a/d/x.txt", lists),
+            ("fn a() { let top = dir.join(\"..\"); read_dir(top.join(\"[a]\")); }", "[a]/d/x.txt", lists),
+            ("fn a() { let top = dir.join(\"..\"); read_dir(format!(\"{top}/$a\")); }", "$a/d/x.txt", lists),
+            ("fn a() { let top = dir.join(\"..\"); WalkDir::new(top.join(\"a/..\")); }", "a/d/x.txt", lists),
+            ("fn a() { let top = dir.join(\"..\"); WalkDir::new(top.join(\"a/d/../../c\")); }", "a/d/x.txt", lists),
             // The name of the directory, in a path that leads elsewhere.
             ("fn a() { let top = dir.join(\"..\"); read_dir(top.join(\"c/a\")); }", "a/d/x.txt", None),
             ("fn a() { stack.pop(); read_dir(made.join(\"c/a/d\")); }", "a/d/x.txt", None),
