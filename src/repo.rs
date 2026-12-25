@@ -18,6 +18,7 @@ use crate::range::{Commit, Range};
 use crate::readers::Sources;
 use crate::{cargo, say};
 use one_unit::deps::{self, Features};
+use one_unit::named::GIVEN;
 use one_unit::platforms;
 
 /// Runs git in `dir` and returns its output, or what it said on failure.
@@ -559,6 +560,8 @@ pub(crate) fn gone_but_named(
         ["(^|[^[:alnum:]_])include(_str|_bytes)?([^[:alnum:]_]|$)".to_owned(), "(^|[^[:alnum:]_])path[[:space:]]*=".to_owned()].into();
     let file_names: BTreeSet<String> = gone.iter().filter_map(|g| g.file_name()?.to_str()).map(escape).collect();
     patterns.extend(file_names.iter().cloned());
+    // A string can spell the name with an escape, or on two lines.
+    patterns.insert("\\\\(x[0-7]|u\\{|$)".to_owned());
     let case = if blind { &["-i"][..] } else { &[] };
     let mut anywhere = grep(top, case, &patterns, &["*.rs"])?;
     // What is Rust and git's `*.rs` leaves out.
@@ -660,8 +663,8 @@ pub(crate) fn gone_but_named(
 pub(crate) struct Listed {
     /// The Rust files that git knows and the untracked ones.
     pub(crate) rust: BTreeSet<PathBuf>,
-    /// The symlinks, tracked, untracked or ignored with a name in `.rs`, with the path each leads to (lower case where the disk
-    /// ignores case).
+    /// The symlinks, tracked, untracked or ignored, with the path each leads to (lower case where the disk ignores case). In a
+    /// directory that git ignores whole, only one with a name in `.rs`.
     pub(crate) links: Vec<(PathBuf, PathBuf)>,
     /// The Rust files that git ignores.
     pub(crate) ignored: Vec<PathBuf>,
@@ -669,11 +672,12 @@ pub(crate) struct Listed {
 
 impl Listed {
     /// `tracked` is what [`tracked`] says, and each untracked file is in `changed`.
-    pub(crate) fn new(top: &Path, tracked: Vec<(PathBuf, bool)>, changed: &[PathBuf], ignored: Vec<PathBuf>) -> Listed {
+    pub(crate) fn new(top: &Path, tracked: Vec<(PathBuf, bool)>, changed: &[PathBuf], mut ignored: Vec<PathBuf>) -> Listed {
         let mut all: BTreeMap<PathBuf, bool> = changed.iter().map(|f| (f.clone(), f.is_symlink())).collect();
         all.extend(tracked);
         let links = all.iter().filter(|(_, link)| **link).map(|(file, _)| file);
         let links = symlinks(top, links.chain(ignored.iter().filter(|f| f.is_symlink())));
+        ignored.retain(|f| f.extension().is_some_and(|e| e == "rs"));
         let rust = all.into_keys().filter(|f| f.extension().is_some_and(|e| e == "rs")).collect();
         Listed { rust, links, ignored }
     }
@@ -694,13 +698,14 @@ pub(crate) fn tracked(top: &Path) -> anyhow::Result<Vec<(PathBuf, bool)>> {
     Ok(files)
 }
 
-/// The Rust files below `top` that git ignores.
+/// The Rust files and the symlinks below `top` that git ignores, but for a symlink in a directory that is ignored whole.
 pub(crate) fn ignored(top: &Path) -> anyhow::Result<Vec<PathBuf>> {
     // A directory that is ignored whole, such as `target/`, git names without its files: each is looked
     // into, but not where cargo builds or npm installs.
-    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", "*.rs"])?);
+    let listed = paths(&git_bytes(top, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])?);
     let listed = listed.into_iter().map(|f| top.join(f));
-    let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(|f| f.extension().is_some_and(|e| e == "rs"));
+    let is_named = |f: &PathBuf| f.extension().is_some_and(|e| e == "rs") || f.is_symlink();
+    let (mut ignored, mut whole): (Vec<PathBuf>, Vec<PathBuf>) = listed.partition(is_named);
     while let Some(dir) = whole.pop() {
         let skip = dir.file_name().is_none_or(|n| n == "target" || n == "node_modules" || n.as_encoded_bytes().starts_with(b"."));
         if skip || !dir.is_dir() {
@@ -1024,7 +1029,13 @@ pub(crate) struct Workspace {
     reads: Vec<(usize, Vec<String>)>,
     /// The root file of each target of each package by path.
     pub(crate) roots: Vec<Root>,
+    /// The files whose paths cargo gives a package by path, each with its variable of [`GIVEN`].
+    pub(crate) given: Vec<(usize, &'static str, PathBuf)>,
+    /// The procedural macros.
+    pub(crate) proc_macros: BTreeSet<usize>,
     pub(crate) host: String,
+    /// The host and the others that the graph is for.
+    pub(crate) targets: Vec<String>,
     pub(crate) all_features: bool,
 }
 
@@ -1125,6 +1136,7 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
     let members: Vec<&str> = meta["workspace_members"].as_array().with_context(lacks)?.iter().filter_map(|m| m.as_str()).collect();
     let mut nodes = Vec::new();
     let mut roots = Vec::new();
+    let (mut given, mut proc_macros) = (Vec::new(), BTreeSet::new());
     let mut index = HashMap::new();
     for package in meta["packages"].as_array().with_context(lacks)? {
         let id = text(package, "id")?;
@@ -1139,7 +1151,12 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
         index.insert(id.clone(), nodes.len());
         let member = members.contains(&id.as_str());
         let mut lists = Vec::new();
+        if package["targets"].as_array().into_iter().flatten().any(|target| target["kind"][0] == "proc-macro") {
+            proc_macros.insert(nodes.len());
+        }
         if let Some(dir) = &dir {
+            let files = GIVEN.into_iter().zip(["readme", "license_file"]);
+            given.extend(files.filter_map(|(variable, key)| Some((nodes.len(), variable, normal(&dir.join(package[key].as_str()?))))));
             let paths = ours(dir, &package["metadata"], "reads", &["reads"])?;
             if !paths.is_empty() {
                 reads.push((nodes.len(), paths));
@@ -1174,7 +1191,8 @@ pub(crate) fn workspace(top: &Path, all_features: bool, others: &[String]) -> an
             nodes[from].deps.push(Dep { to, dev });
         }
     }
-    Ok(Workspace { root, nodes, ignore, reads, roots, host: host.to_owned(), all_features })
+    let targets = [host].into_iter().chain(others.iter().map(String::as_str)).map(str::to_owned).collect();
+    Ok(Workspace { root, nodes, ignore, reads, roots, given, proc_macros, host: host.to_owned(), targets, all_features })
 }
 
 #[cfg(test)]

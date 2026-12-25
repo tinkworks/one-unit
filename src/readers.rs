@@ -8,7 +8,7 @@ use anyhow::Context;
 
 use crate::affected;
 use crate::repo::{self, Root, Workspace};
-use one_unit::named::{Leads, Named, Place, Targets};
+use one_unit::named::{GIVEN, LISTS, Leads, Named, Place, Targets};
 
 /// What reads some files, by the index of its node.
 #[derive(Debug, Default)]
@@ -22,6 +22,8 @@ pub(crate) struct Readers {
     pub(crate) compiles: BTreeSet<(usize, PathBuf)>,
     /// The crate's build script names the file.
     pub(crate) scripts: BTreeSet<(usize, PathBuf)>,
+    /// The crate hands the file's path to a macro that may be a procedural one.
+    pub(crate) handed: BTreeSet<(usize, PathBuf)>,
     /// The other paths of these files that end in `.rs`, through a symlink.
     pub(crate) links: Vec<PathBuf>,
     /// The Rust files with a string that leads to the file. The tests of who compiles one can open it when they run.
@@ -199,14 +201,17 @@ impl<'a> Sources<'a> {
         slashed(above.find(|d| d.join("Cargo.toml").is_file()).unwrap_or(self.top))
     }
 
-    /// Who reads one of `files`.
-    pub(crate) fn readers(&self, files: &[&Path]) -> anyhow::Result<Readers> {
+    /// Who reads one of `files`, which are all there or all `gone`.
+    pub(crate) fn readers(&self, files: &[&Path], gone: bool) -> anyhow::Result<Readers> {
         let nodes = &self.workspace.nodes;
+        let expanders = affected::users_of(nodes, &self.workspace.proc_macros);
         let mut packages = BTreeMap::new();
         let mut package =
             |path: &Path| -> String { packages.entry(path.parent().map(Path::to_owned)).or_insert_with(|| self.package(path)).clone() };
         let mut readers = Readers::default();
-        let mut targets = Targets::new(self.blind);
+        // One that is gone breaks the build of another platform, and nothing says so there.
+        let built_for = self.workspace.targets.iter().filter(|_| !gone).map(String::as_str);
+        let mut targets = Targets::new(self.blind).inside(&slashed(self.top)).built_for(built_for);
         // The changed file that each target stands for.
         let mut origin: Vec<&Path> = Vec::new();
         for &file in files {
@@ -241,8 +246,18 @@ impl<'a> Sources<'a> {
             looked = targets.len();
             let mut more = Vec::new();
             for (place, package, dir, named) in &sources {
-                let leads = named.leads(Place { dir, package }, &targets);
+                let owner = affected::owner(nodes, place);
+                let mut leads = named.leads(Place { dir, package }, &targets);
+                for (_, _, file) in self.workspace.given.iter().filter(|(node, variable, _)| Some(*node) == owner && named.asks(variable)) {
+                    if let Some((target, false)) = targets.at(&slashed(file)) {
+                        leads.entry(target).and_modify(|l| *l = Leads::Text.max(*l)).or_insert(Leads::Text);
+                    }
+                }
                 let Some(&first) = leads.keys().next() else { continue };
+                if let Some(owner) = owner.filter(|owner| expanders.contains(owner)) {
+                    let handed = named.handed(Place { dir, package }, &targets);
+                    readers.handed.extend(handed.into_iter().map(|target| (owner, origin[target].to_owned())));
+                }
                 let opens = leads.iter().any(|(&target, leads)| *leads == Leads::Text && targets.changed(target));
                 readers.through.extend(opens.then(|| (*place).clone()));
                 more.push((slashed(place), package.clone(), origin[first]));
@@ -253,7 +268,7 @@ impl<'a> Sources<'a> {
                     readers.through.extend(opens.then(|| other.clone()));
                     more.push((slashed(&other), self.package(&other), origin[first]));
                 }
-                let Some(owner) = affected::owner(nodes, place) else { continue };
+                let Some(owner) = owner else { continue };
                 let own = nodes[owner].dir.as_deref().is_some_and(|d| slashed(d) == *package);
                 for (target, leads) in leads {
                     let file = origin[target].to_owned();
@@ -366,9 +381,13 @@ fn read_all(files: &[PathBuf], names: &BTreeSet<String>, blind: bool) -> anyhow:
     })
 }
 
-/// A cheap test, before the lexer.
+/// A cheap test, before the lexer: also for what can lead to a file without its name.
 fn may_name(text: &[u8], names: &BTreeSet<String>, blind: bool) -> bool {
     let in_name = |b: &u8| b.is_ascii_alphanumeric() || b"_-.".contains(b) || *b >= 0x80;
+    // A string can spell the name with an escape, or on two lines.
+    if text.array_windows().any(|w| matches!(w, [b'\\', b'x' | b'u' | b'\n' | b'\r'])) {
+        return true;
+    }
     // A name with a blank or the like in it isn't one word below.
     let odd = names.iter().any(|n| !n.bytes().all(|b| in_name(&b)));
     let mut at = 0;
@@ -389,6 +408,9 @@ fn may_name(text: &[u8], names: &BTreeSet<String>, blind: bool) -> bool {
             return true;
         }
         if let Ok(word) = std::str::from_utf8(word) {
+            if GIVEN.contains(&word) || LISTS.contains(&word) {
+                return true;
+            }
             let known = if blind { names.contains(&word.to_ascii_lowercase()) } else { names.contains(word) };
             if known {
                 return true;

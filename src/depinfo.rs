@@ -37,15 +37,13 @@ pub(crate) fn script(message: &Value) -> Option<(String, [PathBuf; 2])> {
     Some((id.to_owned(), [unit.join("run/stdout"), unit.join("output")]))
 }
 
-/// The paths that cargo watches for a build script, from what it printed. From its package's directory, and that whole directory
-/// if it says nothing about when to run again.
-pub(crate) fn watched(printed: &str) -> Vec<&str> {
+/// The paths that cargo watches for a build script, from what it printed and from its package's directory. None if it says
+/// nothing about when to run again: cargo then watches the files that it would package.
+pub(crate) fn watched(printed: &str) -> Option<Vec<&str>> {
     let told = |line| str::strip_prefix(line, "cargo::").or_else(|| line.strip_prefix("cargo:"))?.strip_prefix("rerun-if-");
     let mut told = printed.lines().filter_map(told).peekable();
-    if told.peek().is_none() {
-        return vec![""];
-    }
-    told.filter_map(|line| line.strip_prefix("changed=")).map(str::trim_end).collect()
+    told.peek()?;
+    Some(told.filter_map(|line| line.strip_prefix("changed=")).map(str::trim_end).collect())
 }
 
 /// Where rustc may have written the dep-info for a file it made: `NAME.d` beside `libNAME.rmeta`, or a binary `NAME`.
@@ -82,9 +80,9 @@ mod tests {
 
     #[test]
     fn a_build_script_that_says_nothing_watches_its_package() {
-        assert_eq!(watched("cargo::rustc-cfg=x\nhello\n"), [""]);
-        assert_eq!(watched("cargo::rerun-if-env-changed=X\n"), [""; 0]);
-        assert_eq!(watched("cargo:rerun-if-changed=../a\r\ncargo::rerun-if-changed=b\n"), ["../a", "b"]);
+        assert_eq!(watched("cargo::rustc-cfg=x\nhello\n"), None);
+        assert_eq!(watched("cargo::rerun-if-env-changed=X\n"), Some(vec![]));
+        assert_eq!(watched("cargo:rerun-if-changed=../a\r\ncargo::rerun-if-changed=b\n"), Some(vec!["../a", "b"]));
     }
 
     #[test]
