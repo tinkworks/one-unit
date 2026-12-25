@@ -35,6 +35,7 @@ Runs one test, or lints one crate, and says whether it passed.
   nothing compiled, the features before the change), and the commits and the worktree of `--range`.
 - `src/main.rs`: commands; runs cargo and git and passes cargo's output through.
 - `tests/fixture/`: a crate with a test of each kind (passes, fails, ignored, aborts). It is its own workspace.
+- `docs/outside-tinkworks.md`: one-unit tried on five public repositories: the numbers, and the commands to measure again.
 
 The exit codes are the interface: 125 means "no answer" and never 0. Add a case to `tests/cli.rs` for each new
 way to have no answer.
