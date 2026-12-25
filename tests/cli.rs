@@ -5,8 +5,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// `program` without the caller's settings of cargo and rustc, which would decide what a fixture's build says: a test sets
+/// those it is about. `CARGO` stays, and rustup's own variables: they say which cargo it is, not how it builds.
+fn without_settings(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("CARGO_") || (text.starts_with("RUST") && !text.starts_with("RUSTUP_")) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
+fn cargo() -> Command {
+    without_settings(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// The built one-unit, for a run that starts cargo.
+fn tool() -> Command {
+    without_settings(env!("CARGO_BIN_EXE_one-unit"))
+}
+
 fn fixture(args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+    let mut cmd = tool();
     cmd.args(args)
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture"))
         .env("CARGO_TARGET_DIR", concat!(env!("CARGO_TARGET_TMPDIR"), "/fixture"));
@@ -197,7 +219,7 @@ impl Ws {
 
     /// Writes `Cargo.lock` now, so that running `affected` doesn't change it.
     fn lock(&self) {
-        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        let status = cargo()
             .arg("generate-lockfile")
             .current_dir(self.dir.join(self.sub))
             .env("CARGO_HOME", self.root.join("cargo-home"))
@@ -236,7 +258,7 @@ impl Ws {
             return answer;
         }
         // Cargo brings the checkout's own lockfile up to date first, as any command of it does.
-        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cargo = cargo();
         cargo.args(["metadata", "--format-version", "1"]).current_dir(self.dir.join(cwd)).env("CARGO_HOME", self.root.join("cargo-home"));
         cargo.output().expect("run cargo");
         let before = self.files();
@@ -336,7 +358,7 @@ impl Ws {
     }
 
     fn command(&self, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+        let mut cmd = tool();
         cmd.args(args)
             .current_dir(self.dir.join(cwd))
             .env("CARGO_TARGET_DIR", &self.target)
@@ -1458,7 +1480,7 @@ fn taking(name: &str, pick: &mut impl FnMut(usize) -> usize) -> (Ws, Vec<String>
 #[cfg(unix)]
 fn rebuilt(ws: &Ws) -> BTreeMap<String, bool> {
     let cargo = |args: &[&str]| {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = cargo();
         cmd.args(args)
             .current_dir(&ws.dir)
             .env("CARGO_TARGET_DIR", ws.root.join("target-all"))
@@ -2527,7 +2549,7 @@ impl Ws {
     }
 
     fn check_with(&self, more: &[&str]) -> bool {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = cargo();
         cmd.args(["check", "--workspace", "--quiet"]).args(more).current_dir(&self.dir).env("CARGO_HOME", self.root.join("cargo-home"));
         cmd.env("CARGO_TARGET_DIR", self.root.join("target-all")).output().expect("run cargo").status.success()
     }
@@ -2699,7 +2721,7 @@ fn affected_follows_a_feature_that_a_new_version_stops_asking_for() {
     ws.write("lone/Cargo.toml", &package("lone", &on("dep", "")));
     ws.write("lone/src/lib.rs", "pub fn run() {\n    dep::more()\n}\n");
     let cargo = |args: &[&str]| {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = cargo();
         cmd.args(args).current_dir(&ws.dir).env("CARGO_HOME", ws.root.join("cargo-home"));
         assert!(cmd.status().unwrap().success(), "cargo {args:?}");
     };
@@ -2919,6 +2941,31 @@ fn affected_still_fails_what_fails_without_the_crates_that_share_a_dependency() 
     assert!(ran.is_dir());
 }
 
+/// The caller's `CARGO_*` and `RUST*` don't reach a fixture's build. This test runs itself again with some that would fail it.
+#[test]
+fn fixtures_do_not_see_the_callers_cargo_settings() {
+    const AGAIN: &str = "ONE_UNIT_TEST_WITH_SETTINGS";
+    if std::env::var_os(AGAIN).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fixtures_do_not_see_the_callers_cargo_settings"])
+            .envs([(AGAIN, "1"), ("CARGO_BUILD_WARNINGS", "deny"), ("RUSTFLAGS", "--no-such-flag"), ("RUSTC_WRAPPER", "/none")])
+            .output()
+            .expect("run this test again");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{stderr}");
+        return;
+    }
+    let ws = Ws::new("callers-settings");
+    // Cargo warns of a dependency that nothing uses, and clippy's `-D warnings` says nothing of it.
+    ws.write("app/src/lib.rs", "");
+    assert!(ws.check_all(), "cargo itself");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(one_unit(&["test", "fixture", "tests::passes"]).0, Some(0));
+    let (code, text) = rustdoc_in(&ws.dir, &["-p", "app"], &[]);
+    assert_eq!(code, Some(0), "{text}");
+}
+
 #[test]
 fn affected_downloads_what_the_change_replaced() {
     let ws = Ws::with_shared("shared-download");
@@ -2928,7 +2975,7 @@ fn affected_downloads_what_the_change_replaced() {
         publish(&ws.root.join(name), &package("mid", ""));
     }
     let lock = || {
-        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cargo = cargo();
         cargo.arg("generate-lockfile").current_dir(&ws.dir).env("CARGO_HOME", ws.root.join("cargo-home"));
         assert!(cargo.status().unwrap().success());
     };
@@ -2996,7 +3043,7 @@ fn affected_reads_the_old_features_with_all_that_is_above_the_repository() {
     fs::remove_file(ws.dir.join("Cargo.toml")).unwrap();
     let root = ["base", "app", "lone", "third", "vendor"].iter().fold(root, |root, name| root.replace(name, &format!("ws/{name}")));
     fs::write(ws.root.join("Cargo.toml"), root.replace("exclude = [", "exclude = [\"other\", ")).unwrap();
-    let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let mut cargo = cargo();
     cargo.arg("generate-lockfile").current_dir(ws.dir.join("base")).env("CARGO_HOME", ws.root.join("cargo-home"));
     assert!(cargo.status().unwrap().success());
     ws.commit("a part");
@@ -4825,7 +4872,7 @@ fn rustdoc_workspace(name: &str) -> PathBuf {
 }
 
 fn rustdoc_in(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> (Option<i32>, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+    let mut cmd = tool();
     cmd.arg("rustdoc").args(args);
     output_in(root, cmd, env)
 }
@@ -4835,10 +4882,8 @@ fn output_in(root: &Path, mut cmd: Command, env: &[(&str, &std::ffi::OsStr)]) ->
     cmd.current_dir(root)
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("CARGO_HOME", root.join("cargo-home"));
-    for name in ["RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS", "CARGO_MAKEFLAGS", "MAKEFLAGS"] {
-        cmd.env_remove(name);
-    }
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .env_remove("MAKEFLAGS");
     let out = cmd.envs(env.iter().copied()).output().expect("run it");
     (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout))
 }
@@ -4987,7 +5032,7 @@ fn rustdoc_lints_what_cargo_calls_fresh() {
     );
     let env = [("PATH", &*path)];
     let doc = |flags: &str| {
-        let mut cargo = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cargo = cargo();
         cargo.args(["doc", "--no-deps"]);
         let (code, text) = output_in(&root, cargo, &[("PATH", &*path), ("RUSTDOCFLAGS", flags.as_ref())]);
         assert_eq!(code, Some(0), "{text}");
@@ -5247,7 +5292,7 @@ fn rustdoc_does_not_pass_what_was_not_documented() {
     assert_eq!(code, Some(125), "{text}");
 
     for (name, code) in [("twins", 0), ("tests-only", 125), ("no-doc", 125)] {
-        let mut doc = Command::new(env!("CARGO_BIN_EXE_one-unit"));
+        let mut doc = tool();
         doc.args(["doc", name]);
         let (got, text) = output_in(&root, doc, &[]);
         assert_eq!(got, Some(code), "doc {name}: {text}");
@@ -5575,7 +5620,7 @@ fn affected_stops_at_a_dev_edge_from_the_lock_file_unless_a_feature_goes_past_it
     ws.write("lone/Cargo.toml", &package("lone", ""));
     ws.write("lone/src/lib.rs", "");
     let cargo = |args: &[&str]| {
-        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        let mut cmd = cargo();
         cmd.args(args).current_dir(&ws.dir).env("CARGO_HOME", ws.root.join("cargo-home"));
         assert!(cmd.status().unwrap().success(), "cargo {args:?}");
     };
