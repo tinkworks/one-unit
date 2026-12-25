@@ -337,7 +337,8 @@ them. This changes nothing in your checkout but `target`. If it still can't be r
 no network or the lockfile isn't beside the root manifest (`resolver.lockfile-path`), a pass is 125. So it is after a bump of a
 vendored crate, as your checkout no longer has the old version.
 
-It is a fast check before CI, not a replacement for it.
+It is a fast check before CI, not a replacement for it. [On other Rust repositories](docs/public-repositories.md) has what it left out, and
+how long it took, in five public ones.
 
 ### Plan
 
