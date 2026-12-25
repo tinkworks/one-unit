@@ -52,7 +52,6 @@ const MACROS: &[&str] = &[
 ];
 
 /// More of the standard library's macros, which mean the same wherever they are written.
-#[cfg(feature = "clippy")]
 const PLACELESS: &[&str] = &["compile_error", "include_bytes", "include_str", "thread_local"];
 
 /// Where a path to the standard library or to the crate itself starts.
@@ -185,10 +184,11 @@ impl<'a> File<'a> {
 
     /// Whether any change to this file's crate may be one a dependent sees, whatever [`File::interface`] says: the file asks
     /// where it is (`line!`, `column!`, `Location::caller`), so blank space counts; it takes in Rust source, as text or as
-    /// code from a file that may not be scanned; it gives one of the names in [`MACROS`] or [`ATTRIBUTES`] to something else; or
-    /// it turns on an unstable feature, some of which let a body give a type its meaning. A `#[cfg(test)]` module does none of it.
+    /// code from a file that may not be scanned; it gives one of the names in [`MACROS`], [`PLACELESS`] or [`ATTRIBUTES`] to
+    /// something else; or it turns on an unstable feature, some of which let a body give a type its meaning. A
+    /// `#[cfg(test)]` module does none of it.
     pub(crate) fn whole_crate_matters(&self) -> bool {
-        let known = |name: &str| MACROS.contains(&unraw(name)) || ATTRIBUTES.contains(&unraw(name));
+        let known = |name: &str| [MACROS, PLACELESS, ATTRIBUTES].iter().any(|names| names.contains(&unraw(name)));
         self.shown().into_iter().any(|i| {
             let token = &self.0[i];
             if token.kind != Kind::Word {
@@ -671,6 +671,10 @@ mod tests {
             "use other::{a, format};",
             "use other::test;",
             "use other::my_vec as vec;",
+            "use other::thread_local;",
+            "use other::here as thread_local;",
+            "use other::{a, here as compile_error};",
+            "macro_rules! thread_local { () => {} }",
         ] {
             assert!(matters(text), "{text}");
         }
