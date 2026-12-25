@@ -44,6 +44,33 @@ downloaded and nothing else running. In gitoxide's median and mean, a 125 counts
 - **Most of the 125s** are a changed file in no crate, such as a workflow or a changelog. A list of paths to `ignore` is for
   those; none of these repositories has one.
 
+### Where the time goes in gitoxide
+
+The four slowest plans, in ms by part at 9d2cdf6, one run each ([#119](https://github.com/tinkworks/one-unit/issues/119)):
+
+| Commit | Files changed | `cargo metadata` | git | Scans of the sources | `cargo tree`, before and now | `cargo tree`, for the steps |
+| --- | --- | --- | --- | --- | --- | --- |
+| ce69d0ef3 | 129 | 315 | 82 | 866 | 531 | 556 |
+| 883fd8b89 | 149 | 263 | 95 | 720 | 476 | none |
+| dae14be98 | 72 | 389 | 82 | 335 | 528 | 790 |
+| 26224bfc0 | 123 | 432 | 75 | 442 | 468 | 706 |
+
+**These grow with the repository, not with the change:** `cargo metadata` and each `cargo tree`, which resolve the whole graph;
+reading every Rust file for the name of a changed one (1,935 files with 22.6 MB, about 0.2 s on 4 cores); and for a deleted file
+`git grep` over every file, about 0.15 s. Comparing the sources with the changed files grows with both.
+
+Since then `--plan` runs the scans beside each other and beside the first two `cargo tree`s, and those for the steps at the same time.
+Every one of the 100 plans is the same as before:
+
+| | Median | Slowest | Over 1 s | ce69d0ef3 | 883fd8b89 | dae14be98 | 26224bfc0 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 9d2cdf6 | 0.82 s | 2.51 s | 33 of 100 | 2.50 s | 1.49 s | 2.18 s | 2.10 s |
+| with #119 | 0.79 s | 1.54 s | 16 of 100 | 1.60 s | 1.03 s | 1.59 s | 1.42 s |
+
+What is left can't overlap: the features need the graph, and what to ask for the steps needs the features and the scans. The first
+three columns are one run of each commit, the others medians of 5. All on 25 December 2026 with Rust 1.100.1, on a Linux x86-64
+cloud VM with 4 cores (Xeon, 2.1 GHz), slower than the one above, by [the first command below](#measure-it-again).
+
 ## Is what it leaves out safe?
 
 Three checks, because the first alone is weak: these projects merge what passes, and in the whole sample no test of any crate

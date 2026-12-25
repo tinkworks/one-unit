@@ -378,6 +378,12 @@ only then.
 It starts `cargo metadata`, and `cargo tree` when a `Cargo.toml` or `Cargo.lock` changed. As in a run, these can bring `Cargo.lock` up to
 date and download packages that this machine doesn't have.
 
+**In a large workspace a plan can take over a second**, as cargo resolves the whole graph and every Rust file is read for the names
+of the changed ones. In [gitoxide](https://github.com/GitoxideLabs/gitoxide) (76 crates, 1,935 Rust files) the median is 0.7 s, and
+1.0 s (at most 1.5 s) when a `Cargo.toml` or `Cargo.lock` changed: `one-unit affected <commit>^ --plan` at 100 commits, 25 December
+2026, a Linux x86-64 cloud VM with 4 cores (Xeon, 2.1 GHz).
+[Where the time goes](docs/outside-tinkworks.md#where-the-time-goes-in-gitoxide) has the parts.
+
 ### Files of another crate
 
 A crate that takes a changed or deleted file from another crate's directory counts as changed: clippy and its tests run, and its
