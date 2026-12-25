@@ -23,6 +23,7 @@
 //!   target, which puts its crate in.
 //! - A cfg it can't read, or a file it can't read, puts the crate in.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::{self, Cfg, Target};
@@ -777,10 +778,18 @@ impl Names {
     /// The names an include is called by in `code`: its own, those of `aliases`, and those a `use` gives it here. One
     /// exported under another name can be called from any file with any path. One among a macro's tokens can be called
     /// with any string here, whatever is next to it: how the macro takes its tokens apart isn't read. Not so a whole call
-    /// written in the body of a `macro_rules!` ([`written_call`]).
+    /// written in the body of a `macro_rules!` ([`written_call`]) or in the brackets of a macro of [`WHOLE`].
     fn includes(&mut self, code: &[u8], tokens: &MacroTokens, aliases: &BTreeSet<String>) -> Vec<String> {
+        let whole = LazyCell::new(|| whole_macros(code));
         mentions(code, aliases, |m| {
-            let inside = tokens.around(m.at).any(|t| !(t.rules && written_call(code, t.open, m.at, m.len)));
+            let as_outside = |t: &Tokens| {
+                if t.rules {
+                    written_call(code, t.open, m.at, m.len)
+                } else {
+                    takes_whole(code, t.open, &whole) && whole_call(code, m.at, m.len)
+                }
+            };
+            let inside = tokens.around(m.at).any(|t| !as_outside(t));
             self.reads |= inside;
             self.hands |= inside && m.call.is_none();
             let Some(Imported { public, alias }) = m.imported else { return false };
@@ -1276,6 +1285,49 @@ impl MacroTokens {
     }
 }
 
+/// The macros of the standard library that hand on each argument as it is, so a call in one is made as it is written there.
+const WHOLE: [&str; 22] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "eprint",
+    "eprintln",
+    "format",
+    "format_args",
+    "matches",
+    "panic",
+    "print",
+    "println",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+/// Those of [`WHOLE`] that `code` gives no other meaning. One whose name is anywhere without a `!` after it may be another
+/// macro here: `macro_rules! vec`, `use other::vec`, `use other::x as vec`, `define!(vec)`.
+fn whole_macros(code: &[u8]) -> BTreeSet<&'static str> {
+    let is_called = |at: usize, name: &str| code.get(skip_space(code, at + name.len())) == Some(&b'!');
+    WHOLE.into_iter().filter(|name| words(code, name).into_iter().all(|at| is_called(at, name))).collect()
+}
+
+/// Whether the brackets at `open` are those of a call of one of `whole`, by its name alone: `other::vec!` and `$vec!` can be
+/// any macro.
+fn takes_whole(code: &[u8], open: usize, whole: &BTreeSet<&str>) -> bool {
+    let Some(before) = code[..open].trim_ascii_end().strip_suffix(b"!") else { return false };
+    let before = before.trim_ascii_end();
+    let start = before.iter().rposition(|&b| !is_ident(b)).map_or(0, |p| p + 1);
+    let path = before[..start].trim_ascii_end();
+    whole.contains(ident(before, start)) && !path.ends_with(b"::") && !path.ends_with(b"$")
+}
+
 /// Whether the include at `at`, `len` long, is a whole call (`include_str!(...)`) that the `macro_rules!` whose body opens
 /// at `body` writes itself, so that the rule for a call outside a macro is enough.
 ///
@@ -1284,27 +1336,11 @@ impl MacroTokens {
 /// ends as it does, and for any path at all when it ends in a `$`. Two things could still change the call, and with either
 /// it is no whole call here:
 /// - Another macro gets it as tokens and takes it apart. One written in the body has tokens of its own ([`macro_tokens`]),
-///   which count. One whose `!` a caller gives needs a `$` just before a bracket around the call (`$m $b (...)`), as a
-///   caller can't give half of a pair of brackets.
+///   which count unless it is one of [`WHOLE`]. One whose `!` a caller gives needs a `$` just before a bracket around the
+///   call (`$m $b (...)`), as a caller can't give half of a pair of brackets.
 /// - Its argument calls a macro that isn't `concat!` or `env!`, whose text isn't in the call.
 fn written_call(code: &[u8], body: usize, at: usize, len: usize) -> bool {
-    let bang = skip_space(code, at + len);
-    let open = skip_space(code, bang + 1);
-    let shut = match code.get(open) {
-        Some(b'(') => b')',
-        Some(b'[') => b']',
-        Some(b'{') => b'}',
-        _ => return false,
-    };
-    if code.get(bang) != Some(&b'!') {
-        return false;
-    }
-    let args = &code[open..close(code, open, code[open], shut)];
-    let known = |bang: usize| {
-        let start = args[..bang].iter().rposition(|&b| !is_ident(b)).map_or(0, |p| p + 1);
-        matches!(&args[start..bang], b"concat" | b"env")
-    };
-    if !args.iter().enumerate().filter(|&(_, &b)| b == b'!').all(|(bang, _)| known(bang)) {
+    if !whole_call(code, at, len) {
         return false;
     }
     // Each bracket around it, from the inside.
@@ -1327,6 +1363,27 @@ fn written_call(code: &[u8], body: usize, at: usize, len: usize) -> bool {
         }
     }
     true
+}
+
+/// Whether the include at `at`, `len` long, has its `!`, its brackets and all of its path there, but for what a `$` stands for.
+fn whole_call(code: &[u8], at: usize, len: usize) -> bool {
+    let bang = skip_space(code, at + len);
+    let open = skip_space(code, bang + 1);
+    let shut = match code.get(open) {
+        Some(b'(') => b')',
+        Some(b'[') => b']',
+        Some(b'{') => b'}',
+        _ => return false,
+    };
+    if code.get(bang) != Some(&b'!') {
+        return false;
+    }
+    let args = &code[open..close(code, open, code[open], shut)];
+    let known = |bang: usize| {
+        let start = args[..bang].iter().rposition(|&b| !is_ident(b)).map_or(0, |p| p + 1);
+        matches!(&args[start..bang], b"concat" | b"env")
+    };
+    args.iter().enumerate().filter(|&(_, &b)| b == b'!').all(|(bang, _)| known(bang))
 }
 
 /// Where a macro gets tokens in `code`, each between its brackets: what a `!` and a bracket start, whatever is before
@@ -2003,6 +2060,54 @@ version = "0.1.0"
             assert!(leads(call, "/w/b.txt"), "{call}");
         }
         assert!(Names::of(&format!("call! {{ {} }}", body("include_str!(\"a.txt\")"))).path("/w/b.txt"));
+    }
+
+    #[test]
+    fn a_whole_include_in_a_standard_macro_is_read_as_one_outside_it() {
+        let rules =
+            |body: &str| format!("macro_rules! m {{\n    ($n:literal, $p:literal) => {{ {body} }};\n}}\nconst S: &str = \"b.txt\";\n");
+        let plain =
+            |body: &str| format!("fn f() {{ {body} }}\nmacro_rules! m {{ ($n:literal) => {{ $n }}; }}\nconst S: &str = \"b.txt\";\n");
+        let leads = |text: &str, path: &str| Names::of(text).path(path);
+        for call in [
+            "assert_eq!(b\"x\", include_bytes!(concat!(\"../data/\", $n, \".bin\")));",
+            "$( assert_eq ! [1, f(include_bytes!{concat!($p, \".bin\")})]; )+",
+            "assert!(vec![include_bytes!(concat!($n, \".bin\"))].is_empty(), \"no\")",
+        ] {
+            let text = rules(call);
+            assert!(leads(&text, "/w/data/x.bin"), "{call}");
+            assert!(!leads(&text, "/w/a/old.rs") && !leads(&text, "/w/a/old.tar") && !leads(&text, "/w/b.txt"), "{call}");
+        }
+        for call in ["concat!(\"x\", include_str!(\"a.sh\"))", "println!(\"{}\", include_str!(\"a.sh\"))"] {
+            for text in [rules(call), plain(call)] {
+                assert!(leads(&text, "/w/a.sh") && !leads(&text, "/w/a.tar") && !leads(&text, "/w/b.txt"), "{text}");
+            }
+        }
+        // An end that isn't written, a part of a call, or a macro that may be another one or is in one.
+        for call in [
+            "assert_eq!(1, include_bytes!($p))",
+            "assert_eq!(1, include_bytes!(concat!(\"a/\", $p)))",
+            "assert_eq!(1, include_bytes!(at!()))",
+            "assert_eq!(1, include_bytes, \"a.bin\")",
+            "assert_eq!(1, $n $p (include_bytes!(\"a.bin\")))",
+            "call!(assert_eq!(1, include_bytes!(\"a.bin\")))",
+            "assert_eq!(1, call!(include_bytes!(\"a.bin\")))",
+            "$assert_eq!(include_bytes!(\"a.bin\"))",
+            "other::assert_eq!(include_bytes!(\"a.bin\"))",
+            "stringify!(include_bytes!(\"a.bin\"))",
+        ] {
+            assert!(leads(&rules(call), "/w/b.txt"), "{call}");
+        }
+        for other in [
+            "macro_rules! assert_eq { ($i:ident ! $a:tt) => { $i!(\"b.txt\") }; }",
+            "macro_rules! r#assert_eq { ($i:ident ! $a:tt) => { $i!(\"b.txt\") }; }",
+            "use other::assert_eq;",
+            "use other::{x as assert_eq};",
+            "define!(assert_eq);",
+        ] {
+            let text = format!("{other}\n{}", rules("assert_eq!(include_bytes!(\"a.bin\"))"));
+            assert!(leads(&text, "/w/b.txt"), "{other}");
+        }
     }
 
     /// The blanks that a string of 20 MB leaves are passed over once, not once for each of them.

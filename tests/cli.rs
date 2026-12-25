@@ -1317,6 +1317,35 @@ fn affected_reads_a_whole_include_in_a_macros_body_as_one_outside_it() {
 }
 
 #[test]
+fn affected_reads_an_include_in_a_standard_macro_in_a_macros_body_by_its_end() {
+    let ws = Ws::new("deleted-macro-assert");
+    let lib = |path: &str, arg: &str| {
+        format!(
+            "#[test]\nfn tables() {{\n    macro_rules! check {{\n        ($($name:literal),+) => {{ $( assert_eq!(b\"x\\n\", include_bytes!({path})); )+ }};\n    }}\n    check!({arg});\n}}\n"
+        )
+    };
+    let end = lib("concat!(\"../../base/\", $name, \".bin\")", "\"x\"");
+    let open = lib("concat!(\"../../base/\", $name)", "\"x.bin\"");
+    for (text, gone, code) in [
+        (&end, "base/old.rs", 0),
+        (&end, "base/old.tar", 0),
+        (&end, "base/old.bin", 125),
+        (&open, "base/old.rs", 125),
+        (&open, "base/old.tar", 125),
+    ] {
+        ws.write("lone/src/lib.rs", text);
+        ws.write("base/x.bin", "x\n");
+        ws.write(gone, "");
+        ws.write("base/case.txt", &format!("{gone} {text}"));
+        ws.commit("old");
+        fs::remove_file(ws.dir.join(gone)).unwrap();
+        let (answer, err) = ws.affected(&["main"]);
+        assert_eq!(answer, Some(code), "{gone} {text}\n{err}");
+        ws.reset();
+    }
+}
+
+#[test]
 fn affected_wont_pass_a_deleted_file_that_another_file_of_the_crate_reads_by_a_private_name() {
     let ws = Ws::new("deleted-private-alias");
     let lib = "use std::include_str as inc;\n\npub mod m;\n\npub const L: &str = inc!(\"lib.rs\");\n";
