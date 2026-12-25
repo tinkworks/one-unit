@@ -20,11 +20,15 @@
 //!   nothing here follows a link, nor sees that a listed path doesn't exist (`affected`'s 125). A list in a form these
 //!   scanners don't read, or a path that is absolute, leaves the repository or has a glob character, is every crate.
 //!
+//! [`reach_lints`] is for lints alone, and stops at a crate whose change its users can't see: a comment, a test, the body
+//! of a plain function. It reads the changed crates' sources for that.
+//!
 //! [`Reach::Everything`] is `affected`'s exit 125: "can't tell", which is every crate, never none.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::deps;
+use crate::interface::File;
 
 /// A package by path: its name in `Cargo.lock`, and its directory relative to the repository's root, with `/` between
 /// the parts and no `/` at either end (`""` for a package at the root).
@@ -64,14 +68,78 @@ pub struct Manifest<'a> {
 /// `one-unit affected`. Each package by path in `Cargo.lock` needs its manifest here; one that is missing, or whose
 /// list can't be read or placed in the repository, is [`Reach::Everything`].
 pub fn reach_reading(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: &[Manifest<'_>], changed: &[&str]) -> Reach {
-    answer(lock, old_lock, packages, Some(manifests), changed)
+    answer(lock, old_lock, packages, Some(manifests), None, changed)
+}
+
+/// The repository's files, for [`reach_lints`].
+pub struct Sources<'a> {
+    /// Every file after the change, as [`Package::dir`].
+    pub paths: &'a [&'a str],
+    /// A file's text before the change; `None` when it wasn't there or can't be read. Asked for changed Rust files only.
+    pub old: &'a mut dyn FnMut(&str) -> Option<String>,
+    /// A file's text after the change, as `old`. Asked for the Rust files of the crates with a changed one only.
+    pub new: &'a mut dyn FnMut(&str) -> Option<String>,
+}
+
+/// [`reach_reading`] for `cargo check`, `cargo clippy` and nothing that runs: a dependent is in only when a crate it uses,
+/// directly or not, changed in a way its users can see. **A dependent's tests run the bodies this leaves out**, so
+/// what to test is [`reach_reading`]'s answer. Every changed crate is in, as there.
+///
+/// A crate's users can't see its change when all of it is in Rust files that were there before and still are, and each
+/// is the same but for comments, blank space, `#[cfg(test)]` modules and the bodies of plain functions (not `const`, `async`,
+/// generic, `#[inline]`, returning `impl Trait`, or with an `impl` or an unknown macro inside). They can when
+///
+/// - the crate has a build script, or it or a crate that uses it is a proc macro or has build dependencies: its code runs
+///   while others are compiled;
+/// - a package from elsewhere uses it, whose manifest isn't here;
+/// - a file of the crate can't be read, or tells where it is (`line!`), takes in Rust source as text, gives a standard
+///   macro's name to another, or turns on an unstable feature;
+/// - a package's `reads` names the file.
+///
+/// Beyond what [`reach_reading`] can't see, it doesn't know what another crate's macro does with this one: one that asks for
+/// its line, reads a source file, or comes in by `use other::*` under the name of a standard one.
+pub fn reach_lints(
+    lock: &str,
+    old_lock: Option<&str>,
+    packages: &[Package<'_>],
+    manifests: &[Manifest<'_>],
+    sources: &mut Sources<'_>,
+    changed: &[&str],
+) -> Reach {
+    answer(lock, old_lock, packages, Some(manifests), Some(sources), changed)
+}
+
+/// Whether the users of a crate, in `dir` with this manifest, may see a change that is in its Rust files' bodies alone.
+fn whole_crate_matters(dir: &str, manifest: &str, sources: &mut Sources<'_>) -> bool {
+    // `build = "gen.rs"`, `[build-dependencies]`, or the word anywhere else, which is only wider.
+    if manifest.contains("build") || runs_in_builds(manifest) {
+        return true;
+    }
+    sources.paths.iter().filter(|path| within(path, dir)).any(|path| {
+        let name = path[dir.len()..].trim_start_matches('/');
+        let rust = is_rust(name);
+        name == "build.rs" || rust && (sources.new)(path).is_none_or(|text| File::read(&text).is_none_or(|f| f.whole_crate_matters()))
+    })
+}
+
+/// Whether a package with this manifest may run code it uses while crates are compiled: a proc macro, or a build script
+/// with dependencies. A key can be written with escapes.
+fn runs_in_builds(manifest: &str) -> bool {
+    ["build-dependencies", "build_dependencies", "proc-macro", "proc_macro", "\\u", "\\U", "\\x"].iter().any(|key| manifest.contains(key))
+}
+
+/// Whether a changed Rust file is the same to the crates that use its crate.
+fn unseen(path: &str, sources: &mut Sources<'_>) -> bool {
+    let (Some(old), Some(new)) = ((sources.old)(path), (sources.new)(path)) else { return false };
+    let (Some(old), Some(new)) = (File::read(&old), File::read(&new)) else { return false };
+    !old.whole_crate_matters() && old.interface() == new.interface()
 }
 
 /// [`reach_reading`] without the manifests. It doesn't know the `reads` of any package, and any of them may list any
 /// changed path, so a change is [`Reach::Everything`]; only no change is no crate.
 #[deprecated(since = "0.3.8", note = "it can't narrow a change without the `reads` lists: pass each `Cargo.toml` to `reach_reading`")]
 pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], changed: &[&str]) -> Reach {
-    match answer(lock, old_lock, packages, None, changed) {
+    match answer(lock, old_lock, packages, None, None, changed) {
         Reach::Crates { .. } if !changed.is_empty() => {
             Reach::Everything("no package's `reads` is known, and any may list a changed path: `reach_reading` takes them".into())
         }
@@ -79,7 +147,14 @@ pub fn reach(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], chang
     }
 }
 
-fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifests: Option<&[Manifest<'_>]>, changed: &[&str]) -> Reach {
+fn answer(
+    lock: &str,
+    old_lock: Option<&str>,
+    packages: &[Package<'_>],
+    manifests: Option<&[Manifest<'_>]>,
+    mut sources: Option<&mut Sources<'_>>,
+    changed: &[&str],
+) -> Reach {
     let everything = |why: String| Reach::Everything(why);
     let Some(graph) = deps::graph(lock) else { return everything("Cargo.lock can't be read".into()) };
     let by_path: Vec<usize> = (0..graph.len()).filter(|&i| graph[i].package.source.is_none()).collect();
@@ -112,6 +187,8 @@ fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifest
     }
 
     let mut touched = BTreeSet::new();
+    // Those with a change that their users may not see, once per file; all others in `touched` changed for all to see.
+    let mut quiet = BTreeSet::new();
     for &path in changed {
         if path == "Cargo.toml" {
             return everything("the root Cargo.toml changed".into());
@@ -142,6 +219,10 @@ fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifest
         // A directory, such as a submodule, holds every package below it.
         let below: Vec<usize> = dirs.iter().filter(|(_, d)| within(d, path) && **d != path).map(|(&i, _)| i).collect();
         match owner {
+            Some(o) if !read && below.is_empty() && is_rust(path) && sources.as_mut().is_some_and(|s| unseen(path, s)) => {
+                quiet.insert(o);
+                continue;
+            }
             Some(o) => touched.insert(o),
             None if below.is_empty() && !read => return everything(format!("{path} is in no crate")),
             None => false,
@@ -149,7 +230,20 @@ fn answer(lock: &str, old_lock: Option<&str>, packages: &[Package<'_>], manifest
         touched.extend(below);
     }
 
+    quiet.retain(|i| !touched.contains(i));
+    for &i in &quiet {
+        let Some(sources) = sources.as_mut() else { break };
+        let text = |i: usize| manifests.into_iter().flatten().find(|m| m.name == graph[i].package.name).map(|m| m.text);
+        let runs = |&user: &usize| !dirs.contains_key(&user) || text(user).is_none_or(runs_in_builds);
+        if users_of(&graph, &BTreeSet::from([i])).iter().any(runs)
+            || text(i).is_none_or(|text| whole_crate_matters(dirs[&i], text, sources))
+        {
+            touched.insert(i);
+        }
+    }
+
     let users = users_of(&graph, &touched);
+    touched.extend(quiet);
     let names = |set: &BTreeSet<usize>| -> Vec<String> {
         let names: BTreeSet<&str> = set.iter().filter(|i| dirs.contains_key(i)).map(|&i| graph[i].package.name.as_str()).collect();
         names.into_iter().map(str::to_owned).collect()
@@ -175,6 +269,10 @@ fn place(dir: &str, path: &str) -> Option<String> {
         }
     }
     Some(at.join("/"))
+}
+
+fn is_rust(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, end)| end == "rs")
 }
 
 /// Whether `path` is `dir` or below it.
@@ -480,5 +578,88 @@ dependencies = [
         let graph = deps::graph(&two).expect("a lockfile");
         let serde2 = graph.iter().position(|u| u.package.version == "2.0.0").expect("serde 2");
         assert!(users_of(&graph, &BTreeSet::from([serde2])).is_empty(), "core and web name serde 1.0.0");
+    }
+
+    /// [`reach_lints`] for a change to `crates/core/src/lib.rs`, with `more` files beside it and `keys` added to the
+    /// manifest of the package named.
+    fn lints(old: &str, new: &str, more: &[(&str, &str)], keys: (&str, &str), changed: &[&str]) -> Reach {
+        let mut texts = manifests(&[]);
+        for (_, text) in texts.iter_mut().filter(|(name, _)| *name == keys.0) {
+            text.push_str(keys.1);
+        }
+        let manifests: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        let lib = "crates/core/src/lib.rs";
+        let paths: Vec<&str> = more.iter().map(|(path, _)| *path).chain([lib]).collect();
+        let read = |lib_text: &str, path: &str| {
+            if path == lib { Some(lib_text.to_owned()) } else { more.iter().find(|(p, _)| *p == path).map(|(_, text)| (*text).to_owned()) }
+        };
+        let mut sources = Sources { paths: &paths, old: &mut |path| read(old, path), new: &mut |path| read(new, path) };
+        reach_lints(LOCK, None, &PACKAGES, &manifests, &mut sources, changed)
+    }
+
+    const LIB: [&str; 1] = ["crates/core/src/lib.rs"];
+
+    #[test]
+    fn lints_stop_at_a_crate_whose_users_cant_see_its_change() {
+        let alone = crates(&["core"], &[]);
+        let users = crates(&["core"], &["app", "db", "web"]);
+        assert_eq!(lints("fn f() {}", "fn f() {} // c", &[], ("", ""), &LIB), alone);
+        assert_eq!(lints("fn f() { a(); }", "fn f() { b(); }", &[], ("", ""), &LIB), alone);
+        assert_eq!(lints("fn f() {}", "fn f(a: u8) {}", &[], ("", ""), &LIB), users);
+        // One that its users see, beside one that they don't, in either order.
+        let other = [("crates/web/src/lib.rs", "")];
+        assert_eq!(
+            lints("fn f() {}", "fn f() {} // c", &other, ("", ""), &[LIB[0], "crates/web/page.html"]),
+            crates(&["core", "web"], &["app"])
+        );
+        for changed in [[LIB[0], "crates/core/page.html"], ["crates/core/page.html", LIB[0]]] {
+            assert_eq!(lints("fn f() {}", "fn f() {} // c", &[], ("", ""), &changed), users);
+        }
+        // A crate below a changed one stays in, as changed, when its own change is unseen.
+        assert_eq!(
+            lints("fn f() {}", "fn f(a: u8) {}", &other, ("", ""), &[LIB[0], "crates/web/src/lib.rs"]),
+            crates(&["core", "web"], &["app", "db"])
+        );
+    }
+
+    #[test]
+    fn lints_go_on_when_an_unseen_change_may_still_count() {
+        let users = crates(&["core"], &["app", "db", "web"]);
+        let (old, new) = ("fn f() {}", "fn f() {} // c");
+        for keys in [
+            ("core", "[build-dependencies]\n"),
+            ("core", "[lib]\nproc-macro = true\n"),
+            ("db", "[lib]\nproc-macro = true\n"),
+            ("app", "[target.'cfg(unix)'.build-dependencies]\n"),
+        ] {
+            assert_eq!(lints(old, new, &[], keys, &LIB), users, "{keys:?}");
+        }
+        assert!(runs_in_builds("[lib]\n\"proc\\u002dmacro\" = true\n"), "a key with an escape");
+        assert_eq!(lints(old, new, &[], ("tool", "[build-dependencies]\n"), &LIB), crates(&["core"], &[]), "tool doesn't use core");
+        for file in [
+            ("crates/core/build.rs", "fn main() {}"),
+            ("crates/core/src/a.rs", "pub const L: u32 = line!();"),
+            ("crates/core/src/a.rs", "not \" rust"),
+        ] {
+            assert_eq!(lints(old, new, &[file], ("", ""), &LIB), users, "{file:?}");
+        }
+        assert_eq!(lints(old, new, &[("crates/web/build.rs", "")], ("", ""), &LIB), crates(&["core"], &[]));
+        assert_eq!(lints(old, new, &[], ("", ""), &["crates/core/src/gone.rs"]), users, "no text before and after");
+        assert_eq!(lints("const L: u32 = line!();", "const L: u32 = line!(); // c", &[], ("", ""), &LIB), users);
+        assert!(everything(&lints(old, new, &[], ("", ""), &["Cargo.toml", LIB[0]])));
+        let read = "\n[package.metadata.one-unit]\nreads = [\"../../crates/core/src\"]\n";
+        assert_eq!(lints(old, new, &[], ("tool", read), &LIB), crates(&["core", "tool"], &["app", "db", "web"]));
+    }
+
+    #[test]
+    fn a_package_from_elsewhere_that_uses_a_changed_one_may_run_it() {
+        // `[patch]` can put a package by path below one from the registry, which may be a proc macro.
+        let lock = LOCK.replace("checksum = \"aa\"\n", "checksum = \"aa\"\ndependencies = [\n \"tool\",\n]\n");
+        let texts = manifests(&[]);
+        let manifests: Vec<Manifest<'_>> = texts.iter().map(|(name, text)| Manifest { name, text }).collect();
+        let path = "tools/tool/src/lib.rs";
+        let mut sources = Sources { paths: &[path], old: &mut |_| Some("fn f() {}".into()), new: &mut |_| Some("fn f() {} // c".into()) };
+        let answer = reach_lints(&lock, None, &PACKAGES, &manifests, &mut sources, &[path]);
+        assert_eq!(answer, crates(&["tool"], &["app", "core", "db", "web"]));
     }
 }

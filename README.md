@@ -445,6 +445,15 @@ narrower: `Cargo.lock` doesn't mark dev-dependencies, so their users count too, 
 `one_unit::reach::reach(lock, old_lock, packages, changed)`, with no manifests, is deprecated: it can't know who reads
 a changed path, so any change is `Reach::Everything`.
 
+`one_unit::reach::reach_lints(lock, old_lock, packages, manifests, sources, changed)` is the same for `cargo check` and
+`cargo clippy` alone: it leaves out the dependents of a crate whose change they can't see. That is one in Rust files that
+differ only in comments that aren't documentation, blank space, `#[cfg(test)]` modules, or the bodies of functions that are
+plain: not `const`, `async`, generic, `#[inline]`, in a trait or returning `impl Trait`, and with no `impl` and no macro but
+the standard ones inside. `sources` gives the repository's paths, and a file's text before and after the change. It is a token
+scan, so what it isn't sure of counts as seen: a crate with a build script, one that a proc macro or a package with build
+dependencies uses, a file that says `line!` or takes in Rust source as text. It can't see what another crate's macro does with the
+crate's code. **Don't pick tests with it**: a dependent's tests run the bodies it leaves out.
+
 `one_unit::platforms::platforms(lock, crates, paths, source, on, against)` answers which crates can behave differently
 on one target than on another (`one_unit::cfg::AARCH64_MACOS` against `X86_64_LINUX`; `AARCH64_LINUX` and `X86_64_WINDOWS` are there too), with a reason each: a cfg in
 their own code that can differ, a target-specific dependency, a build script that reads the target, Objective-C,
