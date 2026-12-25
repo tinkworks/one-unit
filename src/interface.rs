@@ -139,17 +139,18 @@ impl<'a> File<'a> {
     /// file it doesn't name plainly; it gives one of the names in [`MACROS`] or [`ATTRIBUTES`] to something else; or it
     /// turns on an unstable feature, some of which let a body give a type its meaning.
     pub(crate) fn whole_crate_matters(&self) -> bool {
-        let known = |name: &str| MACROS.contains(&name) || ATTRIBUTES.contains(&name);
+        let known = |name: &str| MACROS.contains(&unraw(name)) || ATTRIBUTES.contains(&unraw(name));
         self.0.iter().enumerate().any(|(i, token)| {
             if token.kind != Kind::Word {
                 return false;
             }
             let called = self.is(i + 1, "!");
-            match token.text {
+            match unraw(token.text) {
                 "line" | "column" => called,
                 "caller" => i > 0 && self.is(i - 1, ":"),
                 "include" | "include_str" | "include_bytes" => !called || !self.takes_a_named_file(i + 2),
-                "feature" => i > 2 && self.is(i - 1, "[") && self.is(i - 2, "!"),
+                // Also in a `cfg_attr`; a `cfg` writes `feature = ".."`.
+                "feature" => self.is(i + 1, "("),
                 "macro_rules" => called && self.0.get(i + 2).is_some_and(|name| known(name.text)),
                 "use" => {
                     let names = self.0[i + 1..].iter().enumerate().take_while(|(_, t)| t.text != ";");
@@ -365,6 +366,11 @@ fn tokens(text: &str) -> Option<Vec<Token<'_>>> {
     Some(out)
 }
 
+/// A name without the `r#` of a raw identifier: `r#line!()` is `line!()`.
+fn unraw(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || !c.is_ascii()
 }
@@ -529,6 +535,11 @@ mod tests {
             "const S: &str = include_str!(\"lib.r\\x73\");",
             "use std::include_str as text;",
             "#![feature(type_alias_impl_trait)]",
+            "#![cfg_attr(nightly, feature(impl_trait_in_assoc_type))]",
+            "#![r#feature(type_alias_impl_trait)]",
+            "const L: u32 = r#line!();",
+            "macro_rules! r#vec { () => {} }",
+            "use other::my_vec as r#vec;",
             "macro_rules! vec { () => {} }",
             "use other::{a, format};",
             "use other::test;",
