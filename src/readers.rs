@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 
 use crate::affected;
-use crate::repo::{self, Root, Workspace};
+use crate::repo::{self, Root, Workspace, slashed};
 use one_unit::named::{GIVEN, LISTS, Leads, Named, Place, Targets};
 
 /// What reads some files, by the index of its node.
@@ -460,8 +460,4 @@ fn end(link: &Path, to: &Path) -> Option<PathBuf> {
 
 fn lower(path: &Path, blind: bool) -> PathBuf {
     if blind { path.to_string_lossy().to_lowercase().into() } else { path.to_owned() }
-}
-
-fn slashed(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }

@@ -648,19 +648,10 @@ impl Names {
         let text = Text::read(text);
         let (code, quotes) = (&text.code[..], &text.quotes[..]);
         let mut names = Names { chars: text.chars(), ..Names::default() };
-        let mut i = 0;
-        while let Some(found) = find(code, i, b"mod") {
-            i = found + 3;
-            if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
-                continue;
-            }
-            let at = skip_space(code, found + 3);
-            if code.get(at) == Some(&b'$') {
+        for (_, name, next) in mods(code) {
+            if name.is_empty() && next == Some(b'$') {
                 names.mods.insert("$".to_owned());
-                continue;
-            }
-            let (name, len) = mod_name(code, at);
-            if !name.is_empty() && code.get(skip_space(code, at + len)) == Some(&b';') {
+            } else if !name.is_empty() && next == Some(b';') {
                 names.mods.insert(name.to_owned());
             }
         }
@@ -693,10 +684,9 @@ impl Names {
             } else if let [Piece::Package, rest @ ..] = pieces {
                 pieces = rest;
             }
-            let text = |p: &Piece| if let Piece::Text(text) = p { Some(text.clone()) } else { None };
-            match pieces.iter().map(text).collect::<Option<String>>() {
+            match Piece::text(pieces) {
                 Some(path) => names.strings.push((path, true)),
-                None => names.built.push(pieces.last().and_then(text)),
+                None => names.built.push(Piece::end(pieces)),
             }
         }
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
@@ -789,37 +779,23 @@ impl Names {
     /// with any string here, whatever is next to it: how the macro takes its tokens apart isn't read. Not so a whole call
     /// written in the body of a `macro_rules!` ([`written_call`]).
     fn includes(&mut self, code: &[u8], tokens: &MacroTokens, aliases: &BTreeSet<String>) -> Vec<String> {
-        let own = ["include", "include_str", "include_bytes"];
-        let mut includes: Vec<String> = own.map(str::to_owned).into();
-        includes.extend(aliases.iter().filter(|a| !own.contains(&a.as_str())).cloned());
-        let uses = Uses::of(code);
-        let mut i = 0;
-        while let Some(name) = includes.get(i).cloned() {
-            for found in words(code, &name) {
-                let inside = tokens.around(found).any(|t| !(t.rules && written_call(code, t.open, found, name.len())));
-                self.reads |= inside;
-                let bang = skip_space(code, found + name.len());
-                let is_call = code.get(bang) == Some(&b'!') && matches!(code.get(skip_space(code, bang + 1)), Some(b'(' | b'[' | b'{'));
-                self.hands |= inside && !is_call;
-                let Some(public) = uses.public(code, found) else { continue };
-                let after = skip_space(code, found + name.len());
-                if ident(code, after) == "as" {
-                    let (alias, _) = mod_name(code, skip_space(code, after + 2));
-                    if public || alias.is_empty() {
-                        self.built.push(None);
-                    } else {
-                        self.aliases.insert(alias.to_owned());
-                        if !includes.iter().any(|n| n == alias) {
-                            includes.push(alias.to_owned());
-                        }
-                    }
-                } else if public && i >= own.len() {
-                    self.built.push(None);
-                }
+        mentions(code, aliases, |m| {
+            let inside = tokens.around(m.at).any(|t| !(t.rules && written_call(code, t.open, m.at, m.len)));
+            self.reads |= inside;
+            self.hands |= inside && m.call.is_none();
+            let Some(Imported { public, alias }) = m.imported else { return false };
+            let any = match alias {
+                Some(alias) => public || alias.is_empty(),
+                None => public && m.renamed,
+            };
+            if any {
+                self.built.push(None);
+            } else if let Some(alias) = alias {
+                self.aliases.insert(alias.to_owned());
             }
-            i += 1;
-        }
-        includes
+            // Under an exported name any path counts already.
+            !public
+        })
     }
 
     /// Whether a `mod` here can declare `module`.
@@ -976,17 +952,7 @@ fn scan(text: &str) -> Source {
 /// each by the offset of its `mod`.
 fn mod_decls(code: &[u8], attrs: &BTreeMap<usize, Vec<String>>) -> Vec<Mod> {
     let mut mods = Vec::new();
-    let mut i = 0;
-    while let Some(found) = find(code, i, b"mod") {
-        i = found + 3;
-        if (found > 0 && is_ident(code[found - 1])) || code.get(found + 3).is_none_or(|&b| !b.is_ascii_whitespace()) {
-            continue;
-        }
-        let name_at = skip_space(code, found + 3);
-        let (name, len) = mod_name(code, name_at);
-        if name.is_empty() || code.get(skip_space(code, name_at + len)) != Some(&b';') {
-            continue;
-        }
+    for (found, name, _) in self::mods(code).into_iter().filter(|(_, name, next)| !name.is_empty() && *next == Some(b';')) {
         let mut module = Mod { name: name.to_owned(), ..Mod::default() };
         for attr in attrs.get(&found).into_iter().flatten() {
             let head = ident(attr.as_bytes(), 0);
@@ -1184,6 +1150,67 @@ pub(crate) fn words(code: &[u8], word: &str) -> Vec<usize> {
         }
     }
     found
+}
+
+/// Each `mod` in `code`: where it is, the name after it, and the byte after that. A macro's `mod $name` has no name and a `$`.
+pub(crate) fn mods(code: &[u8]) -> Vec<(usize, &str, Option<u8>)> {
+    let read = |at: usize| {
+        let name_at = skip_space(code, at + 3);
+        let (name, len) = mod_name(code, name_at);
+        (at, name, code.get(skip_space(code, name_at + len)).copied())
+    };
+    words(code, "mod").into_iter().map(read).collect()
+}
+
+/// The macros that read a file at a path from where they are called.
+const INCLUDES: [&str; 3] = ["include", "include_str", "include_bytes"];
+
+/// A place in a file that has the name of an include.
+pub(crate) struct Mention<'a> {
+    pub(crate) at: usize,
+    /// How long the name is.
+    pub(crate) len: usize,
+    /// Which of [`INCLUDES`] it is, unless only another file says so.
+    pub(crate) include: Option<&'static str>,
+    /// By a name that a `use` gave it.
+    pub(crate) renamed: bool,
+    /// Where the bracket of a call opens.
+    pub(crate) call: Option<usize>,
+    pub(crate) imported: Option<Imported<'a>>,
+}
+
+/// A `use` of an include.
+#[derive(Clone, Copy)]
+pub(crate) struct Imported<'a> {
+    pub(crate) public: bool,
+    /// The name after `as`, if there is one. Empty if it can't be read.
+    pub(crate) alias: Option<&'a str>,
+}
+
+/// Shows `see` each place in `code` that has the name of an include: its own, one of `aliases` that other files give it, or one
+/// that a `use` gives it here. `see` says whether to look for the alias of a `use` too. The names, in the order they were found.
+pub(crate) fn mentions(code: &[u8], aliases: &BTreeSet<String>, mut see: impl FnMut(&Mention<'_>) -> bool) -> Vec<String> {
+    let mut names: Vec<(String, Option<&'static str>)> = INCLUDES.map(|own| (own.to_owned(), Some(own))).into();
+    names.extend(aliases.iter().filter(|a| !INCLUDES.contains(&a.as_str())).map(|a| (a.clone(), None)));
+    let uses = Uses::of(code);
+    let mut i = 0;
+    while let Some((name, include)) = names.get(i).cloned() {
+        for at in words(code, &name) {
+            let after = skip_space(code, at + name.len());
+            let open = skip_space(code, after + 1);
+            let is_call = code.get(after) == Some(&b'!') && matches!(code.get(open), Some(b'(' | b'[' | b'{'));
+            let alias = (ident(code, after) == "as").then(|| mod_name(code, skip_space(code, after + 2)).0);
+            let imported = uses.public(code, at).map(|public| Imported { public, alias });
+            let call = is_call.then_some(open);
+            let follow = see(&Mention { at, len: name.len(), include, renamed: i >= INCLUDES.len(), call, imported });
+            let alias = imported.and_then(|used| used.alias).filter(|a| follow && !a.is_empty());
+            if let Some(alias) = alias.filter(|a| !names.iter().any(|(n, _)| n == a)) {
+                names.push((alias.to_owned(), include));
+            }
+        }
+        i += 1;
+    }
+    names.into_iter().map(|(name, _)| name).collect()
 }
 
 /// Where each `use` declaration of a file starts. `use<T>` is a bound (`impl X + use<T>`).
@@ -1840,6 +1867,7 @@ version = "0.1.0"
         assert!(named("#[cfg(target_os = \"windows\")]\npub(crate) mod x ;\n"));
         assert!(named("mod inner {\n    mod r#x;\n}\n"));
         assert!(named("macro_rules! m {\n    ($n:ident) => {\n        mod $n;\n    };\n}\n"));
+        assert!(named("macro_rules! m {\n    ($n:ident) => {\n        mod$n;\n    };\n}\n"));
         assert!(named("#[path = \"gen/x.rs\"]\nmod other;\n"));
         assert!(named("include!(\"x.rs\");\n"));
         assert!(named("include!(r\"..\\x.rs\");\n"));
@@ -2185,6 +2213,34 @@ version = "0.1.0"
         assert!(deepest > 3, "{deepest}");
         // One that ended is on nobody's way, or a file of many calls would take the square of their number.
         assert!(macro_tokens(b"a!() b![] c!{} d!()").0.iter().all(|t| t.parent.is_none()));
+    }
+
+    #[test]
+    fn an_include_is_followed_through_the_names_that_a_use_gives_it() {
+        let seen = |code: &str, given: &[&str], follow: bool| {
+            let mut seen = Vec::new();
+            let given = given.iter().map(|&g| g.to_owned()).collect();
+            let names = mentions(code.as_bytes(), &given, |m| {
+                let name = code[m.at..m.at + m.len].to_owned();
+                seen.push((name, m.include, m.renamed, m.call.is_some(), m.imported.map(|i| (i.public, i.alias.map(str::to_owned)))));
+                follow
+            });
+            (seen, names.into_iter().skip(INCLUDES.len()).collect::<Vec<_>>())
+        };
+        let code = "pub use std::include as a;\nuse a as r#b;\nb!(x);\nc! {}\n";
+        let own = Some("include");
+        let first = ("include".to_owned(), own, false, false, Some((true, Some("a".to_owned()))));
+        let second = ("a".to_owned(), own, true, false, Some((false, Some("b".to_owned()))));
+        let third = ("b".to_owned(), own, true, true, None);
+        let (places, names) = seen(code, &[], true);
+        assert_eq!(names, ["a", "b"]);
+        // `b` is found where it is declared too, with nothing after it that tells more.
+        let declared = ("b".to_owned(), own, true, false, Some((false, None)));
+        assert_eq!(places[..2], [first.clone(), ("a".to_owned(), own, true, false, Some((true, None)))]);
+        assert_eq!(places[2..], [second, declared, third]);
+        // Not when `see` says so, and one that another file gives has no include to its name here.
+        let given = ("c".to_owned(), None, true, true, None);
+        assert_eq!(seen(code, &["c", "include"], false), (vec![first, given], vec!["c".to_owned()]));
     }
 
     #[test]

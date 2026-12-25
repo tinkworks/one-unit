@@ -580,7 +580,7 @@ pub(crate) fn gone_but_named(
     // A crate the change deleted whole has no file left to name one.
     for (dir, modules) in crates.iter().filter(|(dir, _)| dir.is_dir()) {
         let mut patterns: BTreeSet<String> = modules.iter().map(|m| escape(m)).collect();
-        patterns.insert("mod[[:space:]]+\\$[[:alnum:]_]+".to_owned());
+        patterns.insert("mod[[:space:]]*\\$[[:alnum:]_]+".to_owned());
         let mut files = grep(dir, &[&["-w"][..], case].concat(), &patterns, &["*.rs"])?;
         files.extend(unlisted.iter().filter(|f| f.starts_with(dir)).cloned());
         files.retain(|f| crate_of(f).as_deref() == Some(dir.as_path()));
@@ -603,7 +603,7 @@ pub(crate) fn gone_but_named(
         text => {
             let script = script_files.contains(&f.to_owned());
             let of = |t: String| {
-                let dir = f.parent().map_or_else(String::new, |d| fold(&d.to_string_lossy().replace('\\', "/")));
+                let dir = f.parent().map_or_else(String::new, |d| fold(&slashed(d)));
                 let names = if f.file_name().is_some_and(|n| n == "Cargo.toml") {
                     platforms::Names::of_manifest(&fold(&t), &dir)
                 } else {
@@ -626,7 +626,7 @@ pub(crate) fn gone_but_named(
 
     for g in gone {
         // Rust's strings are UTF-8, so one can name a path that isn't only by a name built where it can't be read.
-        let path = fold(&g.to_string_lossy().replace('\\', "/"));
+        let path = fold(&slashed(g));
         let by_path =
             |f: &&PathBuf| read.get(*f).is_some_and(|n| n.as_ref().is_none_or(|n| n.path(&path) || (handed && n.path_in_a_macro(&path))));
         let mut by: Vec<&PathBuf> = anywhere.iter().chain(&manifests).chain(script_files.iter().copied()).filter(by_path).collect();
@@ -783,6 +783,11 @@ fn symlinks<'a>(top: &Path, links: impl Iterator<Item = &'a PathBuf>) -> Vec<(Pa
         found.push((link.clone(), at));
     }
     found
+}
+
+/// `path` as text, with `/` between its parts.
+pub(crate) fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// `path` without its `.`s and `..`s, whatever is a symlink on its way.
