@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::{self, Cfg, Target};
 use crate::platforms::{
-    self, MacroTokens, Uses, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space,
+    self, Imported, MacroTokens, blank_spaces, close, ident, lex, macro_tokens, mod_name, path_values, raw_start, skip_space,
 };
 
 /// How a path is written.
@@ -289,6 +289,22 @@ pub(crate) enum Piece {
     Unknown,
 }
 
+impl Piece {
+    fn as_text(&self) -> Option<&str> {
+        if let Piece::Text(text) = self { Some(text) } else { None }
+    }
+
+    /// The path that these are, if each is a text.
+    pub(crate) fn text(pieces: &[Piece]) -> Option<String> {
+        pieces.iter().map(Piece::as_text).collect()
+    }
+
+    /// The text that the path ends in, if the last of these is one.
+    pub(crate) fn end(pieces: &[Piece]) -> Option<String> {
+        pieces.last()?.as_text().map(str::to_owned)
+    }
+}
+
 /// A `concat!` this deep in others isn't read, as each takes a part of the stack.
 const MAX_DEPTH: usize = 32;
 
@@ -436,50 +452,34 @@ impl Named {
         let text = Text::read(text);
         let code = &text.code;
         let mut named = Named { chars: text.chars(), ..Named::default() };
-        for at in platforms::words(code, "mod") {
-            let name_at = skip_space(code, at + 3);
-            let (name, len) = mod_name(code, name_at);
-            let kind = if code.get(skip_space(code, name_at + len)) == Some(&b'{') { &mut named.inline } else { &mut named.mods };
-            if !name.is_empty() {
-                kind.insert(name.to_owned());
-            }
+        for (_, name, next) in platforms::mods(code).into_iter().filter(|(_, name, _)| !name.is_empty()) {
+            let kind = if next == Some(b'{') { &mut named.inline } else { &mut named.mods };
+            kind.insert(name.to_owned());
         }
 
         let tokens = macro_tokens(code);
         let in_rules = |at: usize| tokens.around(at).any(|t| t.rules);
-        let uses = Uses::of(code);
         // The strings that an include reads.
         let mut read = BTreeSet::new();
-        let mut includes =
-            vec![("include".to_owned(), How::Code), ("include_str".to_owned(), How::Read), ("include_bytes".to_owned(), How::Read)];
-        let own = includes.len();
-        let mut i = 0;
-        while let Some((name, how)) = includes.get(i).cloned() {
-            for at in platforms::words(code, &name) {
-                let bang = skip_space(code, at + name.len());
-                let open = skip_space(code, bang + 1);
-                if let Some(end) = text.shut(open).filter(|_| code.get(bang) == Some(&b'!')) {
-                    let from = text.quotes.partition_point(|q| q.0 < open);
-                    read.extend(text.quotes[from..].iter().take_while(|q| q.1 < end).map(|q| q.0));
-                    named.include(&text.pieces(open + 1, end - 1, 0), how, in_rules(at));
-                } else if let Some(public) = uses.public(code, at) {
-                    if ident(code, bang) == "as" {
-                        let (alias, _) = mod_name(code, skip_space(code, bang + 2));
-                        // Another file can call it by this name.
-                        named.built.push(Built { end: None, elsewhere: public });
-                        if !includes.iter().any(|(n, _)| n == alias) && !alias.is_empty() {
-                            includes.push((alias.to_owned(), how));
-                        }
-                    } else if public && i >= own {
-                        named.built.push(Built { end: None, elsewhere: true });
-                    }
-                } else if tokens.around(at).next().is_some() {
-                    // A macro is handed the name, or writes the rest of the call from what it is handed.
-                    named.built.push(Built { end: None, elsewhere: in_rules(at) });
-                }
+        platforms::mentions(code, &BTreeSet::new(), |m| {
+            if let Some((open, end)) = m.call.and_then(|open| Some((open, text.shut(open)?))) {
+                let from = text.quotes.partition_point(|q| q.0 < open);
+                read.extend(text.quotes[from..].iter().take_while(|q| q.1 < end).map(|q| q.0));
+                let how = if m.include == Some("include") { How::Code } else { How::Read };
+                named.include(&text.pieces(open + 1, end - 1, 0), how, in_rules(m.at));
+                return false;
             }
-            i += 1;
-        }
+            if let Some(Imported { public, alias }) = m.imported {
+                // Another file can call it by this name.
+                if alias.is_some() || (public && m.renamed) {
+                    named.built.push(Built { end: None, elsewhere: public });
+                }
+            } else if tokens.around(m.at).next().is_some() {
+                // A macro is handed the name, or writes the rest of the call from what it is handed.
+                named.built.push(Built { end: None, elsewhere: in_rules(m.at) });
+            }
+            true
+        });
 
         let calls =
             |name: &str| platforms::words(code, name).into_iter().any(|at| code.get(skip_space(code, at + name.len())) == Some(&b'('));
@@ -537,20 +537,17 @@ impl Named {
 
     /// The path an include is given. `rules`: in the body of a macro, so from wherever that is called.
     fn include(&mut self, pieces: &[Piece], how: How, rules: bool) {
-        let texts = |pieces: &[Piece]| {
-            let text = |p: &Piece| if let Piece::Text(text) = p { Some(text.clone()) } else { None };
-            pieces.iter().map(text).collect::<Option<String>>()
-        };
         let at = |from| if rules { From::Anywhere } else { from };
         match pieces {
-            [Piece::Package, rest @ ..] if texts(rest).is_some() => self.write(&texts(rest).unwrap_or_default(), how, at(From::Package)),
-            _ if texts(pieces).is_some() => self.write(&texts(pieces).unwrap_or_default(), how, at(From::File)),
+            [Piece::Package, rest @ ..] if Piece::text(rest).is_some() => {
+                self.write(&Piece::text(rest).unwrap_or_default(), how, at(From::Package));
+            }
+            _ if Piece::text(pieces).is_some() => self.write(&Piece::text(pieces).unwrap_or_default(), how, at(From::File)),
             // What a build script wrote is no file of ours.
-            [Piece::Out, rest @ ..] if texts(rest).is_some_and(|t| !t.contains("..")) => {}
+            [Piece::Out, rest @ ..] if Piece::text(rest).is_some_and(|t| !t.contains("..")) => {}
             _ => {
-                let end = pieces.last().and_then(|p| if let Piece::Text(text) = p { Some(text.clone()) } else { None });
                 self.any_code |= how == How::Code;
-                self.built.push(Built { end, elsewhere: rules });
+                self.built.push(Built { end: Piece::end(pieces), elsewhere: rules });
             }
         }
     }

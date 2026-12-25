@@ -1017,6 +1017,14 @@ fn affected_wont_pass_a_deleted_file_that_a_mod_behind_a_feature_still_names() {
     let (code, err) = ws.affected(&["main", "--all-features"]);
     assert_eq!(code, Some(1), "{err}");
 
+    // A macro of another file writes the `mod`, with no space before its `$`.
+    ws.write("lone/src/lib.rs", "#[macro_use]\nmod m;\n#[cfg(feature = \"x\")]\nm!(x);\n");
+    ws.write("lone/src/m.rs", "#[allow(unused_macros)]\nmacro_rules! m {\n    ($n:ident) => {\n        mod$n;\n    };\n}\n");
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("lone/src/x.rs is gone and a `mod`"), "{err}");
+    fs::remove_file(ws.dir.join("lone/src/m.rs")).unwrap();
+
     // Gone with its `mod`, or never named by one: nothing is left to compile, as before.
     ws.write("lone/src/lib.rs", "");
     let (code, err) = ws.affected(&["main"]);
