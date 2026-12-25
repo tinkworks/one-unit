@@ -524,10 +524,12 @@ nothing changed.
 
 Every crate is asked for, and the ones whose inputs passed before are skipped, when a configuration file for the whole workspace
 changed (`clippy.toml`, `rust-toolchain.toml`, ...), or a `Cargo.toml` or `Cargo.lock` that could give another crate other features. So
-it is for all crates of a set with a `workspace`, since the root's graph doesn't have them.
+it is for all crates of a set with a `workspace`, since the root's graph doesn't have them, and of a set with a `cfg` or an `env`, since
+these can turn on a `[target.'cfg(..)'.dependencies]` table that makes another crate a dependent.
 
 It is 125 when a set, its unit graph or the toolchain can't be read, when a target's standard library isn't installed, when rustflags are
-configured in a way that would lose a set's `cfg` (such as `RUSTFLAGS`), and when a changed file is one that no set covers or
+configured in a way that would lose a set's `cfg` (such as `RUSTFLAGS`), when the change reaches a crate of the root's workspace and every
+set has a `workspace`, and when a changed file is one that no set covers or
 compiled, as with `affected`. `--ignore` and the [lists](#lists-in-cargotoml) apply.
 
 On tinkworks/waaagh at 00def72 with three sets (no features, `waaagh/postgres`, `waaagh/otel`), a cloud VM with 4 cores of a 2.1 GHz Xeon, 25 December

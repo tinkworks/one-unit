@@ -5672,6 +5672,50 @@ fn clippy_affected_fails_in_the_only_set_that_has_the_lint() {
     assert!(!err.contains("lone"), "{err}");
 }
 
+/// Without the set's flags cargo's graph has no `app -> base`, so the change alone doesn't say that `app` has to be linted.
+#[test]
+fn clippy_affected_lints_a_dependent_that_only_the_sets_cfg_makes_one() {
+    let ws = Ws::new("clippy-cfg-dependent");
+    let lints = "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(special)'] }\n";
+    let table = "[target.'cfg(special)'.dependencies]\nbase = { path = \"../base\" }\n";
+    ws.write("app/Cargo.toml", &package("app", &format!("{table}\n{lints}")));
+    ws.write("app/src/lib.rs", "#[cfg(special)]\npub fn run() -> u32 {\n    base::answer()\n}\n");
+    for flags in ["cfg = [\"special\"]", "env = { RUSTFLAGS = \"--cfg special\" }"] {
+        clippy_sets(&ws, &[("host", ""), ("special", flags)]);
+        ws.write("base/src/lib.rs", "pub fn answer() -> u64 {\n    43\n}\n");
+        let (code, err) = ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+        assert_eq!(code, Some(1), "{flags}: {err}");
+        assert!(last(&err).starts_with("one-unit: FAILED: clippy --affected main: app (set `special`) ("), "{flags}: {err}");
+        ws.reset();
+    }
+}
+
+/// `fuzz` compiles `base`, but lints only itself.
+#[test]
+fn clippy_affected_says_nothing_of_a_crate_when_every_set_is_for_another_workspace() {
+    let ws = Ws::new("clippy-elsewhere");
+    ws.write("fuzz/Cargo.toml", &format!("{}\n[workspace]\n", package("fuzz", "[dependencies]\nbase = { path = \"../base\" }\n")));
+    ws.write("fuzz/src/lib.rs", "pub fn fuzz() -> u32 {\n    base::answer()\n}\n");
+    let lock = "version = 4\n\n[[package]]\nname = \"base\"\nversion = \"0.0.0\"\n\n[[package]]\nname = \"fuzz\"\nversion = \"0.0.0\"\ndependencies = [\n \"base\",\n]\n";
+    ws.write("fuzz/Cargo.lock", lock);
+    clippy_sets(&ws, &[("fuzz", "workspace = \"fuzz\"")]);
+    let run = || ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
+
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n");
+    let (code, err) = run();
+    assert_eq!(code, Some(125), "{err}");
+    assert!(last(&err).contains("no set is for the workspace of app, base"), "{err}");
+    // What does fail is still said.
+    ws.write("fuzz/src/lib.rs", "pub fn fuzz() -> u64 {\n    base::answer()\n}\n");
+    let (code, err) = run();
+    assert_eq!(code, Some(1), "{err}");
+    ws.reset();
+    // The set answers for its own crates.
+    ws.write("fuzz/src/lib.rs", "pub fn fuzz() -> u32 {\n    base::answer() + 1\n}\n");
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
+}
+
 /// Cargo refuses a feature that no crate it is asked for has, so the ones that have it are linted along.
 #[test]
 fn clippy_affected_asks_for_the_crates_that_have_the_sets_features() {
@@ -5716,12 +5760,13 @@ fn clippy_affected_lints_on_each_target_only_the_crate_that_can_tell_them_apart(
     clippy_sets(&ws, &[("host", env), ("windows", &target(WINDOWS)), ("freebsd", &target(FREEBSD))]);
     let run = || ws.one_unit(".", &["clippy", "--affected", "main"], &[]);
 
-    // `base` and `app` need a `core` that isn't there for the other targets, so linting them there would be no pass.
+    // `base` and `app` need a `core` that isn't there for the other targets, so linting them there would be no pass. `lone` is asked for
+    // too, as the sets have an `env`.
     ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n");
     let (code, err) = run();
-    assert_eq!((code, set_counts(&err)), (Some(0), vec![[2, 0, 0], [0, 0, 2], [0, 0, 2]]), "{err}");
+    assert_eq!((code, set_counts(&err)), (Some(0), vec![[3, 0, 0], [0, 0, 3], [0, 0, 3]]), "{err}");
     let (code, err) = run();
-    assert_eq!((code, set_counts(&err)), (Some(0), vec![[0, 2, 0], [0, 0, 2], [0, 0, 2]]), "{err}");
+    assert_eq!((code, set_counts(&err)), (Some(0), vec![[0, 3, 0], [0, 0, 3], [0, 0, 3]]), "{err}");
 
     without_core(&ws, "lone", "\n#[cfg(windows)]\npub trait OnWindows {}\n");
     let (code, err) = run();
@@ -5832,7 +5877,8 @@ fn clippy_affected_says_nothing_of_a_set_it_cant_read_or_a_file_no_set_reads() {
     fs::remove_file(ws.dir.join("README.md")).unwrap();
     ws.write("base/src/lib.rs", "mod more;\npub use more::answer;\n");
     ws.write("base/src/more.rs", "pub fn answer() -> u32 {\n    46\n}\n");
-    for counts in [vec![[2, 0, 0], [0, 0, 2]], vec![[0, 2, 0], [0, 0, 2]]] {
+    // `lone` too in the set with the cfg, where it passed before.
+    for counts in [vec![[2, 0, 0], [0, 1, 2]], vec![[0, 2, 0], [0, 1, 2]]] {
         let (code, err) = run(&[]);
         assert_eq!((code, set_counts(&err)), (Some(0), counts), "{err}");
     }

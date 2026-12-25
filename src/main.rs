@@ -1140,7 +1140,9 @@ fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra:
 
 /// Lints the crates a change since `base` reaches in each of the workspace's sets (`one_unit::clippy`). A set in another workspace has no
 /// graph here to say who uses what, so all its crates are asked for, and the ones whose inputs passed before aren't linted again. So
-/// are all of this one's when the change can reach any of them: by a configuration file, or by the features of a dependency.
+/// are all of this one's when the change can reach any of them: by a configuration file, or by the features of a dependency. And so are
+/// they in a set with a `cfg` or an `env`: the graph here is read without these, and a `[target.'cfg(..)'.dependencies]` table can make a
+/// crate a dependent only with them.
 fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, String)> {
     let (root, metadata) = repo::workspace_metadata()?;
     let mut sets = clippy::sets(&metadata).context("can't tell")?;
@@ -1156,14 +1158,15 @@ fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, St
 
     let reached: BTreeSet<Krate> = plan.changed.iter().chain(&plan.dependents).cloned().collect();
     let whole = !plan.workspace_wide.is_empty() || change.can_refeature(reached.len());
-    let members = workspace.nodes.iter().filter(|n| n.member).map(|n| n.krate.clone());
-    let crates: BTreeSet<Krate> = if whole { members.collect() } else { reached };
+    let members: BTreeSet<Krate> = workspace.nodes.iter().filter(|n| n.member).map(|n| n.krate.clone()).collect();
+    let crates = if whole { members.clone() } else { reached };
     let elsewhere = |set: &clippy::Set| !set.workspace.is_empty();
     if crates.is_empty() && !sets.iter().any(elsewhere) {
         return Err(change.nothing());
     }
     for set in sets.iter_mut().filter(|set| !elsewhere(set)) {
-        set.crates = Some(crates.iter().map(|k| k.name.clone()).collect());
+        let asked = if set.cfg.is_empty() && set.env.is_empty() { &crates } else { &members };
+        set.crates = Some(asked.iter().map(|k| k.name.clone()).collect());
     }
     let report = clippy::run(&root, &sets, Some(&repo::target_dir()?.join("one-unit-clippy"))).context("can't tell")?;
 
@@ -1188,6 +1191,10 @@ fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, St
     }
 
     let mut reasons = report.unknown.clone();
+    // The other workspaces' sets compile these crates, but lint only their own.
+    if !crates.is_empty() && sets.iter().all(elsewhere) {
+        reasons.push(format!("no set is for the workspace of {}", names(&crates)));
+    }
     // Every member was asked for, by a key that holds the configuration.
     let unchecked: Vec<&Path> = plan.unchecked().into_iter().filter(|f| !plan.workspace_wide.iter().any(|w| w == f)).collect();
     let (covered, uncovered): (Vec<&Path>, Vec<&Path>) = unchecked.iter().partition(|f| theirs(f));
