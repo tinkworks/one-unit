@@ -185,7 +185,7 @@ pub fn same_lists(old: &str, new: &str, of: &str) -> bool {
 /// such table. `None` when the list, or anything that could hold a part of it, is in a form not read here: a backslash in
 /// any header or key (an escape can spell `one-unit`), the table written as dotted keys or inline, another key in it, a
 /// string with an escape, an empty path, a `[project]` (cargo reads it as `[package]` before edition 2024), a manifest TOML
-/// rejects for a table or key defined twice or for other whitespace than a space or tab. Not checked, and so not `None`: a value TOML
+/// rejects for a table or key defined twice or for other whitespace than a space or tab outside strings and comments. Not checked, and so not `None`: a value TOML
 /// rejects in a key outside the list (`x = [,]`, a bad escape, a date that isn't one); `affected` can't tell there either. Headers and keys are read part by part, quoted or not, so only a list that is
 /// read in full is ever an answer.
 pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
@@ -195,8 +195,8 @@ pub(crate) fn reads(manifest: &str) -> Option<Vec<String>> {
     let inside = |path: &[String]| path.len() >= OURS.len() && path.iter().zip(OURS).all(|(part, ours)| part == ours);
     let (mut table, mut seen, mut found, mut value) = (Vec::<String>::new(), false, None::<Vec<String>>, None::<String>);
     let mut depth = 0;
-    // No whitespace but a space, a tab and a line feed: TOML rejects the rest, where `trim` accepts it.
-    if manifest.chars().any(|c| c.is_whitespace() && !matches!(c, ' ' | '\t' | '\n')) {
+    // Every line, as `plain_lines` leaves out one that is blank, or a comment, to `trim`.
+    if !manifest.split('\n').all(only_toml_blanks) {
         return None;
     }
     let mut seen_paths = Seen::default();
@@ -275,8 +275,11 @@ impl Seen {
     /// Whether this header is allowed; an array of tables starts its elements afresh.
     fn header(&mut self, path: &[String], array: bool) -> bool {
         let clash = self.keys.iter().any(|k| path.starts_with(k))
-            || self.dotted.iter().any(|d| path.starts_with(d))
-            || self.headers.iter().any(|(h, was_array)| h == path && !(array && *was_array));
+            // A table that dotted keys made can't be opened again, but one under it can.
+            || self.dotted.iter().any(|d| d == path)
+            || self.headers.iter().any(|(h, was_array)| h == path && !(array && *was_array))
+            // `[a.b]` made `a` a table, which `[[a]]` can't make an array.
+            || (array && !self.headers.iter().any(|(h, _)| h == path) && self.headers.iter().any(|(h, _)| h.starts_with(path)));
         if clash {
             return false;
         }
@@ -437,17 +440,41 @@ fn nesting(line: &str, mut depth: usize) -> Option<usize> {
             '#' => break,
             '[' | '{' => depth += 1,
             ']' | '}' => depth = depth.checked_sub(1)?,
-            '"' | '\'' => loop {
-                match chars.next()? {
-                    '\\' if c == '"' => drop(chars.next()?),
-                    end if end == c => break,
-                    _ => {}
-                }
-            },
+            '"' | '\'' => skip_string(&mut chars, c)?,
             _ => {}
         }
     }
     Some(depth)
+}
+
+/// Moves past the end of a string that `quote` opened. `None` if it doesn't end.
+fn skip_string(chars: &mut std::str::Chars<'_>, quote: char) -> Option<()> {
+    loop {
+        match chars.next()? {
+            '\\' if quote == '"' => drop(chars.next()?),
+            end if end == quote => return Some(()),
+            _ => {}
+        }
+    }
+}
+
+/// Whether the line has no whitespace that TOML rejects, where `trim` accepts it: any but a space or tab, except that a
+/// string or comment can hold what isn't ASCII. `false` too if a string doesn't end on the line.
+fn only_toml_blanks(line: &str) -> bool {
+    let blank = |c: char| matches!(c, ' ' | '\t');
+    if line.chars().any(|c| c.is_ascii() && c.is_whitespace() && !blank(c)) {
+        return false;
+    }
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '#' => break,
+            '"' | '\'' if skip_string(&mut chars, c).is_none() => return false,
+            c if c.is_whitespace() && !blank(c) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// `None` if there is a multi-line string, which can hold anything, a header too.
@@ -732,14 +759,26 @@ log = { path = "log" }
             "[dependencies]\n[dependencies]\n",
             "[package]\nname = \"a\"\n\u{a0}[dependencies]\n",
             "\u{a0}# a comment\n[package]\n",
+            "[package]\n\u{a0}\n",
+            "[package]\nname = \"a\"\u{a0}\n",
+            "[package]\nname\u{2003}= \"a\"\n",
+            "[package]\nname = \"a\u{b}\"\n",
+            "[package]\nname = \"a\u{c}\"\n",
+            "# a\u{c}\n[package]\n",
             "[dependencies]\nx = 1\n[dependencies.x]\n",
             "a = 1\n[a]\n",
             "a = 1\n[a.b]\n",
             "a.b = 1\na = 2\n",
             "[a]\nb.c = 1\n[a.b]\n",
+            "[a]\nb.c = 1\n[[a.b]]\n",
+            "[a]\nb.c = 1\n[a.b.c]\n",
+            "[a]\nb.c.d = 1\n[a.b.c]\n",
+            "[a]\nb.c = 1\n[a.b.d]\n[a.b.d]\n",
             "[a.b]\n[a]\nb = 1\n",
             "[[a]]\n[a]\n",
             "[a]\n[[a]]\n",
+            "[a.b]\n[[a]]\n",
+            "[[a.b]]\n[[a]]\n",
             "[package.metadata.one-unit]\nreads = []\nreads = []\n",
         ] {
             assert!(toml::from_str::<toml::Table>(manifest).is_err(), "toml takes {manifest}");
@@ -751,6 +790,26 @@ log = { path = "log" }
             assert!(toml::from_str::<toml::Table>(manifest).is_ok(), "toml rejects {manifest}");
             assert_eq!(reads(manifest), Some(vec![]), "{manifest}");
         }
+    }
+
+    #[test]
+    fn reads_the_list_beside_dotted_keys_and_non_ascii_whitespace() {
+        let list = "[package.metadata.one-unit]\nreads = [\"../x\"]\n";
+        for before in [
+            "[package]\nmetadata.docs.rs.x = 1\n",
+            "[package]\nmetadata.docs.rs.x = 1\n[package.metadata.docs.other]\ny = 1\n",
+            "package.metadata.docs.rs.x = 1\n",
+            "[package]\ndescription = \"a\u{a0}b\\\"\u{3000}\"\n",
+            "[package]\ndescription = 'a\u{85}\u{2028}b' # c\u{a0}d\n",
+            "# a\u{a0}comment\n[package]\nkeywords = [\n \"a\u{2003}\",\n]\n",
+            "[package.metadata.\"a\u{a0}b\"]\n'c\u{a0}d' = 1\n",
+        ] {
+            let manifest = format!("{before}{list}");
+            assert_eq!(meant(&manifest), Ok(vec!["../x".to_owned()]), "{manifest}");
+            assert_eq!(reads(&manifest), Some(vec!["../x".to_owned()]), "{manifest}");
+        }
+        let manifest = "[package.metadata.one-unit]\nreads = [\"../a\u{a0}b\"]\n";
+        assert_eq!(reads(manifest), Some(vec!["../a\u{a0}b".to_owned()]), "in a path of the list");
     }
 
     /// What TOML means: the manifest doesn't parse (`Err(true)`), `reads` isn't a list of strings (`Err(false)`), or the paths.
@@ -813,13 +872,13 @@ log = { path = "log" }
     #[test]
     fn reads_agrees_with_toml_or_cant_tell() {
         let mut picks = Picks(72);
-        let pool = ["../x", "data", "../../a/b.txt", "tests/cases/"];
+        let pool = ["../x", "data", "../../a/b.txt", "tests/cases/", "a\u{a0}b"];
         let (mut agreed, mut lists, mut rejected) = (0, 0, 0);
-        for _ in 0..5000 {
+        for _ in 0..7000 {
             let paths: Vec<&str> = (0..picks.below(4)).map(|_| pool[picks.below(pool.len())]).collect();
             let array = picks.array(&paths);
             let reads = picks.key("reads");
-            let list = match picks.below(16) {
+            let list = match picks.below(18) {
                 0 => format!("[{}]\n{reads} = {array}", picks.dotted(&["package", "metadata", "one-unit"])),
                 1 => format!("[{}]\n{} = {array}", picks.dotted(&["package", "metadata"]), picks.dotted(&["one-unit", "reads"])),
                 2 => format!("[package]\nname = \"a\"\n{} = {array}", picks.dotted(&["metadata", "one-unit", "reads"])),
@@ -839,6 +898,17 @@ log = { path = "log" }
                     format!("[{}]\n{reads} = {array}\n[package.metadata]\none-unit = 1", picks.dotted(&["package", "metadata", "one-unit"]))
                 }
                 14 => format!("[[{}]]\n{reads} = {array}\n[[bin]]\n[[bin]]", picks.dotted(&["package", "metadata", "one-unit"])),
+                15 => {
+                    let other = ["docs", "one-unit", "a\u{a0}b"][picks.below(3)];
+                    let dotted = picks.dotted(&["metadata", other, "x"]);
+                    let header = picks.dotted(&["package", "metadata", "one-unit"]);
+                    format!("[{}]\n{dotted} = 1\n[{header}]\n{reads} = {array}", picks.key("package"))
+                }
+                16 => {
+                    let blank = ["\u{a0}", "\u{85}", "\u{2003}", "\u{b}", "\u{c}"][picks.below(5)];
+                    let line = ["d = \"a~b\"", "d = 'a~'", "d = 1 # a~b", "# ~", "~# a", "~", "d =~1", "d = \"a\"~"][picks.below(8)];
+                    format!("{}\n[{}]\n{reads} = {array}", line.replace('~', blank), picks.dotted(&["package", "metadata", "one-unit"]))
+                }
                 _ => String::new(),
             };
             let head = if picks.below(2) == 0 { "[package]\nname = \"a\"\nversion = \"0.1.0\"\n# a comment\n" } else { "" };
@@ -858,6 +928,30 @@ log = { path = "log" }
         }
         assert!(agreed > 1000 && lists > 100, "only {agreed} answers, {lists} with paths: the cases test little");
         assert!(rejected > 100, "only {rejected} manifests TOML rejects");
+    }
+
+    /// Headers, arrays of tables and dotted keys over a few names, in any order: which ones TOML takes depends on what came before.
+    #[test]
+    fn reads_never_takes_an_order_of_tables_that_toml_rejects() {
+        let mut picks = Picks(73);
+        let names = ["package", "metadata", "one-unit", "b"];
+        let (mut read, mut rejected) = (0, 0);
+        for _ in 0..20_000 {
+            let mut manifest = String::new();
+            for _ in 0..=picks.below(5) {
+                let path = (0..=picks.below(3)).map(|_| names[picks.below(names.len())]).collect::<Vec<_>>().join(".");
+                manifest += &match picks.below(5) {
+                    0 => format!("[[{path}]]\n"),
+                    1 | 2 => format!("[{path}]\n"),
+                    _ => format!("{path} = 1\n"),
+                };
+            }
+            let (meant, answer) = (meant(&manifest), reads(&manifest));
+            assert!(answer.is_none() || answer == meant.clone().ok(), "{manifest}\nreads {answer:?}, TOML means {meant:?}");
+            read += usize::from(answer.is_some());
+            rejected += usize::from(meant == Err(true));
+        }
+        assert!(read > 1000 && rejected > 1000, "only {read} answers and {rejected} rejected: the cases test little");
     }
 
     #[test]
