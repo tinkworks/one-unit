@@ -2,7 +2,7 @@
 //! such as a server that reads them through an API.
 //!
 //! - [`reach`]: which crates of a workspace a change reaches, from `Cargo.lock`, where each package by path is and its
-//!   manifest's `reads`.
+//!   manifest's `reads`; and which of them a lint of it can answer differently for.
 //! - [`platforms`]: which crates of a workspace can behave differently on one target than on another, from their
 //!   manifests and sources.
 //! - [`mod@cfg`]: `cfg` predicates and their value on a target.
@@ -11,6 +11,7 @@
 
 pub mod cfg;
 pub mod deps;
+mod interface;
 pub mod named;
 pub mod platforms;
 pub mod reach;

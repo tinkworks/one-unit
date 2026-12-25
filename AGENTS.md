@@ -17,7 +17,8 @@ Runs one test, or lints one crate, and says whether it passed.
 - `src/named.rs`: which paths a Rust file writes, where rustc reads them from, and whether one leads to a given file. No I/O.
 - `src/readers.rs`: who reads a changed file from another crate's directory or through a symlink, for `affected`.
 - `src/reach.rs`: which crates a change reaches, from `Cargo.lock`, where each package by path is and, for
-  `reach_reading`, its manifest's `reads`. No I/O.
+  `reach_reading`, its manifest's `reads`. `reach_lints` stops at a change its users can't see. No I/O.
+- `src/interface.rs`: what of a Rust file a dependent's check can see, by a token scan, for `reach_lints`. No I/O.
 - `src/flags.rs`: the packages and features that cargo's arguments ask for, and whether the manifests have those
   features (`cargo metadata`). No I/O.
 - `src/depinfo.rs`: which files rustc read, from cargo's JSON messages and rustc's dep-info. No I/O.
