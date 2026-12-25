@@ -381,6 +381,8 @@ users are linted, also one below a path that `--ignore` names, as that is about 
 - code that lists directories (`read_dir`, `WalkDir`, `WalkBuilder`, `glob` or `globwalk`) and names one above the file: in a string
   (`"../a"`), in the call with only `..`s (`read_dir("..")`), or where it goes up, by the name of the directory that both are in or
   of the next one (`top.join("a")`). For `glob` and `globwalk` a wildcard stands for any name: `"../*/x.txt"` lists all of `..`.
+  A `glob` that can't be the function of the `glob` crate or a re-export of it doesn't count: a method (`x.glob()`), a function of
+  a type (`Value::glob()`), a `fn glob` or `mod glob`, or a module in a longer path, unless that ends in `glob` or `glob_with`.
   In a package whose directory the file is below, any code that lists directories counts, whatever it names;
 - `CARGO_PKG_README` or `CARGO_PKG_LICENSE_FILE` in a string of its own files, when its manifest gives that file;
 - a `path` or `build` in its `Cargo.toml`, or a symlink, that leads to it. A symlink beside its `Cargo.toml` to a license, notice,
