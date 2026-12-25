@@ -44,7 +44,7 @@ downloaded and nothing else running. In gitoxide's median and mean, a 125 counts
 ## Is what it leaves out safe?
 
 Three checks, because the first alone is weak: these projects merge what passes, and in the whole sample no test of any crate
-went from passing to failing.
+went from passing to failing, but for one of gitoxide's that measures CPU time. It failed once, at 883fd8b89, whose answer is a 125.
 
 1. **The tests.** `cargo nextest run --workspace` at each commit and at its parent, looking for a test that fails only after the
    change. Doctests didn't run.
@@ -59,7 +59,7 @@ went from passing to failing.
 | rustls | 100 | 1,701 | 0 | 100 | 0 |
 | prost | 94 | 26,847 | 0 | 94 | **1** |
 | typst | 100 | 7,808 | 0 | 99 | 0 |
-| gitoxide | 25 | 63,033 | 0 | 99 | 0 |
+| gitoxide | 100 | 294,299 | 0 | 99 | 0 |
 
 - **The wrong pass** is prost's 903bf0539, a new version of criterion in two manifests. It moved a package that `prost-derive`
   uses, and the plan leaves `prost-derive` out. No test failed. Git ignores the lockfile there, so `affected` doesn't see it change
@@ -67,12 +67,13 @@ went from passing to failing.
 - **The reads** found one commit in gitoxide, 3a268c29b, that changes a file (`.gitattributes`) which git opens in the tests of a
   crate that isn't tested. Those tests passed. This leaves manifests out: many gitoxide tests run cargo, which opens all of them.
 
+- **gitoxide's tests ran in two parts**, the 25 newest commits and later the 75 older ones, on two VMs of the same kind.
+
 **Not covered:**
 
-- gitoxide's tests at the 75 older commits: a run takes 3 minutes there. Checks 2 and 3 cover those commits.
 - Six commits of prost: three don't compile here, with the Rust and the packages of today; one build failed on a missing generated
   file, probably because we had stopped an earlier one; and two come right after one of those, so they have no parent to compare with.
-- 17 tests of rustls that need IPv6, and 9 to 13 of gitoxide, which fail here at every commit.
+- 17 tests of rustls that need IPv6, and 9 to 14 of gitoxide, which fail here at every commit that has them.
 
 ## Tests that live in another crate
 
