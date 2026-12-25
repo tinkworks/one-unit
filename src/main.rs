@@ -20,6 +20,7 @@ mod rustdoc;
 mod stress;
 mod unit;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -28,6 +29,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::Context;
@@ -693,6 +695,8 @@ struct Shared<'a> {
     /// The packages whose features changed.
     moved: BTreeSet<usize>,
     crates: BTreeSet<Krate>,
+    /// What [`Shared::others`] said, by what it was asked for: each time is a run of cargo.
+    asked: Mutex<BTreeMap<BTreeSet<Krate>, BTreeSet<usize>>>,
 }
 
 impl<'a> Shared<'a> {
@@ -706,13 +710,40 @@ impl<'a> Shared<'a> {
             return None;
         }
         say(&format!("features changed of {}, used by {}", names(moved.iter().map(|&i| &nodes[i].krate)), names(&crates)));
-        Some(Self { workspace, whole, moved, crates })
+        Some(Self { workspace, whole, moved, crates, asked: Mutex::default() })
     }
 
     /// The packages that a step for `crates` builds with other features than the whole workspace does.
     fn others(&self, crates: &BTreeSet<Krate>) -> anyhow::Result<BTreeSet<usize>> {
+        let asked = || self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(others) = asked().get(crates) {
+            return Ok(others.clone());
+        }
         let features = self.workspace.features(Some(crates)).context("can't tell")?;
-        Ok(affected::refeatured(&self.workspace.nodes, &features, &self.whole))
+        let others = affected::refeatured(&self.workspace.nodes, &features, &self.whole);
+        asked().insert(crates.clone(), others.clone());
+        Ok(others)
+    }
+
+    /// [`Shared::step`] for each of `done`, with what they ask cargo for asked at the same time.
+    fn steps(&self, done: [&[Krate]; 2]) -> anyhow::Result<[BTreeSet<Krate>; 2]> {
+        let mut ask = BTreeSet::new();
+        for done in done {
+            let done: BTreeSet<Krate> = done.iter().cloned().collect();
+            let left = &self.crates - &done;
+            if left.len() < self.crates.len() {
+                ask.insert(done);
+            }
+            ask.insert(left);
+        }
+        ask.retain(|crates| !crates.is_empty());
+        std::thread::scope(|scope| {
+            for crates in &ask {
+                // One that fails is asked again below, if a step needs it, and says why there.
+                scope.spawn(|| drop(self.others(crates)));
+            }
+        });
+        Ok([self.step(done[0])?, self.step(done[1])?])
     }
 
     /// What to run a step for that was run for `done`. With who else asks for the features, if anybody is left to run it for.
@@ -783,6 +814,11 @@ fn watches(dir: &Path, printed: &[PathBuf; 2], files: &[&Path]) -> Option<bool> 
     Some(files.iter().map(|f| real(f)).any(|file| watched.iter().any(|w| file.starts_with(w))))
 }
 
+/// Whether a change to `files` can have given a package other features, when only `checked` of so many `members` were looked at.
+fn can_refeature(files: &[PathBuf], checked: usize, members: usize) -> bool {
+    checked < members && files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock"))
+}
+
 /// The change since a base, and what it touches.
 struct Change {
     top: PathBuf,
@@ -795,11 +831,14 @@ struct Change {
     gone: repo::Gone,
     /// Who reads one of the files that are still there from another crate, or through a symlink.
     readers: Readers,
+    /// What [`Change::features`] is to say, if it was read ahead.
+    ahead: RefCell<Option<anyhow::Result<(Features, Features)>>>,
 }
 
 impl Change {
-    /// In the graph with all features if `all_features`, for this platform and `platforms`.
-    fn since(base: &str, ignore: &[String], all_features: bool, platforms: &[String]) -> anyhow::Result<Self> {
+    /// In the graph with all features if `all_features`, for this platform and `platforms`. With `ahead`, the features that the
+    /// change can have moved are read beside the sources, for who needs them next.
+    fn since(base: &str, ignore: &[String], all_features: bool, platforms: &[String], ahead: bool) -> anyhow::Result<Self> {
         let top = PathBuf::from(repo::git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim_end().to_owned()).canonicalize()?;
         // Git walks the whole checkout for the untracked files and again for the ignored ones, so that goes on beside the rest.
         let (workspace, merge_base, files, listed) = std::thread::scope(|scope| {
@@ -821,20 +860,32 @@ impl Change {
         let narrowed = repo::narrow(&top, &merge_base, root, nodes, &files);
         let mut plan = affected::plan(root, nodes, &files, &narrowed, &repo::manifest_dirs(&top, &files), &lists);
         let kept: Vec<&Path> = files.iter().map(PathBuf::as_path).filter(|f| !lists.ignore.iter().any(|i| f.starts_with(i))).collect();
-        let sources = Sources::read(&top, &workspace, &listed, &kept)?;
-        let mut gone = repo::gone_but_named(&top, &kept, &files, &listed, &sources)?;
-        plan.add_namers(nodes, &gone.by);
         let (there, deleted): (Vec<&Path>, Vec<&Path>) = kept.iter().partition(|f| f.symlink_metadata().is_ok());
-        let mut readers = sources.readers(&there, false)?;
+        let ahead = ahead && can_refeature(&files, plan.changed.len(), plan.members);
+        // None of these needs another's answer, and each takes long in a large repository.
+        let (features, scans) = std::thread::scope(|scope| {
+            let panicked = |_| anyhow::anyhow!("reading the sources panicked");
+            let features = ahead.then(|| scope.spawn(|| features_around(&workspace, &top, &merge_base, &files)));
+            let scans = Sources::read(&top, &workspace, &listed, &kept).and_then(|sources| {
+                std::thread::scope(|scope| {
+                    let gone = scope.spawn(|| repo::gone_but_named(&top, &kept, &files, &listed, &sources));
+                    // Who names a deleted file tells by failing: its build, or a test that opens the file.
+                    let namers = scope.spawn(|| sources.readers(&deleted, true));
+                    let readers = sources.readers(&there, false);
+                    Ok((gone.join().map_err(panicked)??, readers?, namers.join().map_err(panicked)??))
+                })
+            });
+            let features = features.map(|f| f.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading the features panicked"))));
+            (features, scans)
+        });
+        let (mut gone, mut readers, namers) = scans?;
+        plan.add_namers(nodes, &gone.by);
         readers.links.retain(|f| !lists.ignore.iter().any(|i| f.starts_with(i)));
         plan.add_readers(nodes, &readers);
-        // Who names a deleted file tells by failing: its build, or a test that opens the file.
-        let namers = sources.readers(&deleted, true)?;
         plan.add_readers(nodes, &namers);
         readers.through.extend(namers.through);
         gone.named.extend(namers.compiles.into_iter().chain(namers.scripts).chain(namers.handed).map(|(_, file)| file));
-        drop(sources);
-        Ok(Self { top, workspace, merge_base, files, lists, plan, gone, readers })
+        Ok(Self { top, workspace, merge_base, files, lists, plan, gone, readers, ahead: RefCell::new(features) })
     }
 
     /// The changed file that is at `path`, or the one with a string that leads to a changed file.
@@ -969,11 +1020,12 @@ impl Change {
 
     /// Whether the change can have given a package other features, when only `checked` members were looked at.
     fn can_refeature(&self, checked: usize) -> bool {
-        checked < self.plan.members && self.files.iter().any(|f| f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock"))
+        can_refeature(&self.files, checked, self.plan.members)
     }
 
     fn features(&self) -> anyhow::Result<(Features, Features)> {
-        features_around(&self.workspace, &self.top, &self.merge_base, &self.files)
+        let ahead = self.ahead.take();
+        ahead.unwrap_or_else(|| features_around(&self.workspace, &self.top, &self.merge_base, &self.files))
     }
 
     /// Why members that aren't in `checked` can break although their files didn't change: a changed manifest can move a package that
@@ -1057,7 +1109,7 @@ impl Change {
                     None => "built along, for the features it asks for".to_owned(),
                 }
             };
-            match shared.step(&steps[0].1).and_then(|lint| Ok([lint, shared.step(&steps[1].1)?])) {
+            match shared.steps([&steps[0].1, &steps[1].1]) {
                 Ok([lint, test]) => add([&lint, &test], &why),
                 // A run gets here after its first steps, and ends with this.
                 Err(e) => late = Some(format!("the features of a part of the workspace can't be read: {:#}", e.root_cause())),
@@ -1143,7 +1195,7 @@ fn doc_lints(base: Option<&str>, package: Vec<String>, ignore: &[String], extra:
     let mut platforms: Vec<String> = given.iter().filter_map(|arg| arg.strip_prefix("--target=")).map(str::to_owned).collect();
     platforms.extend(given.windows(2).filter(|two| two[0] == "--target").map(|two| two[1].clone()));
     platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
-    let change = base.map(|base| Change::since(base, ignore, features, &platforms)).transpose()?;
+    let change = base.map(|base| Change::since(base, ignore, features, &platforms, false)).transpose()?;
     let crates = match &change {
         Some(Change { plan, .. }) => [&plan.changed[..], &plan.dependents].concat(),
         // As `-p` takes it, until cargo has read the workspace.
@@ -1195,7 +1247,7 @@ fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, St
     let mut platforms: Vec<String> = sets.iter().filter_map(|set| set.target.clone()).collect();
     platforms.extend(std::env::var("CARGO_BUILD_TARGET"));
     // Any feature counts as all of them.
-    let change = Change::since(base, ignore, sets.iter().any(|set| !set.features.is_empty()), &platforms)?;
+    let change = Change::since(base, ignore, sets.iter().any(|set| !set.features.is_empty()), &platforms, false)?;
     let Change { workspace, lists, plan, .. } = &change;
     let shown = |files: &BTreeSet<PathBuf>| change.shown(&files.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     if !lists.edited.is_empty() {
@@ -1288,7 +1340,7 @@ fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, St
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
 /// With `plan_only` it prints the crates it starts with, and builds nothing.
 fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option<&str>, plan_only: bool) -> anyhow::Result<Answered> {
-    let change = Change::since(base, ignore, all_features, &[])?;
+    let change = Change::since(base, ignore, all_features, &[], plan_only)?;
     let Change { workspace, lists, plan, .. } = &change;
     let root = &workspace.root;
     let filter = filterset.map_or_else(String::new, |expr| format!(" --filterset {}", quoted(expr)));

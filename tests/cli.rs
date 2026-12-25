@@ -3230,7 +3230,8 @@ fn affected_reads_the_old_features_only_for_a_manifest_and_leaves_nothing() {
 
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     fs::remove_file(ws.dir.join("app/README.md")).unwrap();
-    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\ntree\nclippy\ntree\ntest\n");
+    // Clippy and the tests run for the same crates, so cargo is asked only once what features those have.
+    assert_eq!(run(), "metadata\nclippy\ntest\ntree\ntree\ntree\nclippy\ntest\n");
 
     // Where `A` and `a` are the same file, the copy has a link to the one when the other is put back.
     ws.reset();
@@ -5918,6 +5919,54 @@ fn affected_plans_what_a_run_builds_and_builds_nothing() {
         }
         assert_eq!(lists_of(&out), run, "{name}: {}", calls());
     }
+}
+
+/// In a large workspace each of these takes long, so none waits for another: here each one ends only when the others have started.
+#[test]
+fn affected_plan_reads_the_features_beside_the_sources_and_asks_for_each_step_at_once() {
+    let ws = Ws::with_shared("plan-at-once");
+    ws.write("third/Cargo.toml", &package("third", "[dev-dependencies]\nbase = { path = \"../base\" }\n"));
+    ws.write("third/src/lib.rs", "// x\n");
+    ws.write("base/old.txt", "x\n");
+    ws.lock();
+    ws.commit("a dev edge");
+    ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+    fs::remove_file(ws.dir.join("base/old.txt")).unwrap();
+
+    let (bin, started) = (ws.root.join("bin"), ws.root.join("started"));
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&started).unwrap();
+    // `meet <kind> <how many>` waits until so many of the kind have started. The cap is for a version where they never do.
+    let meet = "meet() {\n  i=0\n  while [ $(ls \"$STARTED\" | grep -c \"^$1\") -lt $2 ]; do\n    \
+                i=$((i + 1)); [ $i -gt 400 ] && echo \"error: $1 alone\" >&2 && exit 9; sleep 0.05\n  done\n}\n";
+    let cargo = "case \"$*\" in\n\
+                 *' -p '*) : > \"$STARTED/step.$$\"; meet step 3 ;;\n\
+                 'tree '*) : > \"$STARTED/whole.$$\"; meet whole 2 ;;\n\
+                 esac\necho \"$*\" >> \"$CALLS\"\nexec \"$REAL_CARGO\" \"$@\"\n";
+    let git = "case \" $* \" in *' grep '*) meet whole 2 ;; esac\nPATH=$REAL_PATH exec git \"$@\"\n";
+    for (name, text) in [("cargo", cargo), ("git", git)] {
+        fs::write(bin.join(name), format!("#!/bin/sh\n{meet}{text}")).unwrap();
+        fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+    let real_path = std::env::var("PATH").unwrap();
+    let env = [
+        ("CARGO", text(bin.join("cargo"))),
+        ("REAL_CARGO", std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())),
+        ("CALLS", text(ws.root.join("calls"))),
+        ("STARTED", text(started)),
+        ("PATH", format!("{}:{real_path}", text(bin))),
+        ("REAL_PATH", real_path),
+    ];
+    let (code, out, says) = ws.plan(".", &["main"], &env.each_ref().map(|(name, value)| (*name, value.as_str())));
+    let lines = "clippy and test base: base/Cargo.toml changed\nclippy app: uses base\nclippy third: its tests use base\n\
+                 test app: uses dep through base; dep has other features now\n\
+                 clippy and test lone: uses dep; dep has other features now\n\
+                 test third: its tests use dep through base; dep has other features now\n";
+    assert_eq!((code, out.as_str()), (Some(0), lines), "{says}");
+    let calls = fs::read_to_string(ws.root.join("calls")).unwrap();
+    let trees: Vec<&str> = calls.lines().filter(|call| call.starts_with("tree ")).collect();
+    assert_eq!((trees.len(), trees.iter().collect::<BTreeSet<_>>().len()), (5, 5), "each is asked once: {calls}");
 }
 
 #[test]
