@@ -376,10 +376,12 @@ users are linted, also one below a path that `--ignore` names, as that is about 
   `include_str!`, `include_bytes!`, `#[path]`, a macro, a test that opens it. In `format!("{dir}/../x")` the variable is taken for
   the package's directory;
 - code that goes up (a string with `..`, `parent()`, `ancestors()` or `pop()`) and has each part of the path in its strings, from
-  the directory that the file and the package are both in: `dir.join("..").join("a").join("x.txt")`;
+  the directory that the file and the package are both in: `dir.join("..").join("a").join("x.txt")`. In a package whose
+  directory the file is below, as one at the root, the code needn't go up;
 - code that lists directories (`read_dir`, `WalkDir`, `WalkBuilder`, `glob` or `globwalk`) and names one above the file: in a string
   (`"../a"`), in the call with only `..`s (`read_dir("..")`), or where it goes up, by the name of the directory that both are in or
-  of the next one (`top.join("a")`);
+  of the next one (`top.join("a")`). For `glob` and `globwalk` a wildcard stands for any name: `"../*/x.txt"` lists all of `..`.
+  In a package whose directory the file is below, any code that lists directories counts, whatever it names;
 - `CARGO_PKG_README` or `CARGO_PKG_LICENSE_FILE` in a string of its own files, when its manifest gives that file;
 - a `path` or `build` in its `Cargo.toml`, or a symlink, that leads to it. A symlink beside its `Cargo.toml` to a license, notice,
   readme or changelog, by its name (with no extension, `.md` or `.txt`), counts only when a string names it;

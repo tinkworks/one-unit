@@ -1696,6 +1696,17 @@ fn affected_tests_who_opens_a_changed_or_deleted_file_when_it_runs() {
     assert!(last(&err).contains("test app, lone"), "{err}");
 }
 
+/// The first match of a pattern `<dir>/*/<rest>`, without the crate of that name.
+#[cfg(unix)]
+const GLOB: &str = "#[cfg(test)]
+fn glob(pattern: &str) -> std::path::PathBuf {
+    let (dir, rest) = pattern.split_once(\"/*/\").unwrap();
+    let mut dirs = std::fs::read_dir(dir).unwrap().map(|d| d.unwrap().path().join(rest));
+    dirs.find(|p| p.is_file()).unwrap()
+}
+
+";
+
 /// A test that opens the file by a path no single string has.
 #[cfg(unix)]
 #[test]
@@ -1717,21 +1728,52 @@ fn affected_tests_who_puts_the_path_of_a_changed_file_together_or_lists_its_dire
         (format!("{dir}.parent().unwrap().join(\"base\").join(\"d\").join(\"x.txt\")"), "base/d/x.txt"),
         (first("\"../base/d\""), "base/d/x.txt"),
         (first(&format!("{dir}.join(\"..\").join(\"base\").join(\"d\")")), "base/d/x.txt"),
+        ("glob(\"../*/d/x.txt\")".to_owned(), "base/d/x.txt"),
         ("\"../base/donn\\u{e9}es.txt\"".to_owned(), "base/donn\u{e9}es.txt"),
         ("env!(\"CARGO_PKG_README\")".to_owned(), "notes/README.md"),
         ("env!(\"CARGO_PKG_LICENSE_FILE\")".to_owned(), "notes/LICENSE"),
         // Through a link to a directory, which git ignores.
         ("\"linked/x.txt\"".to_owned(), "base/d/x.txt"),
     ] {
-        ws.write("lone/src/lib.rs", &format!("#[test]\nfn same() {{\n    assert_eq!(std::fs::read({path}).unwrap(), b\"data\\n\");\n}}\n"));
+        let glob = if path.starts_with("glob") { GLOB } else { "" };
+        ws.write(
+            "lone/src/lib.rs",
+            &format!("{glob}#[test]\nfn same() {{\n    assert_eq!(std::fs::read({path}).unwrap(), b\"data\\n\");\n}}\n"),
+        );
         ws.commit(&path);
-        if !ws.dir.join("lone/linked").exists() {
+        // Only for its own case: the link alone makes `lone` a reader.
+        if path.contains("linked") {
             symlink("../base/d", ws.dir.join("lone/linked")).unwrap();
         }
         ws.write(file, "other\n");
         let (code, err) = ws.affected(&["main"]);
         assert_eq!(code, Some(1), "{path}: {err}");
         assert!(last(&err).contains("lone"), "{path}: {err}");
+        ws.reset();
+    }
+}
+
+/// A package at the root has its members' files below it, so its code needn't go up to them.
+#[test]
+fn affected_tests_a_root_package_that_puts_the_path_of_a_members_file_together_or_lists_its_own_directory() {
+    let ws = Ws::new("root-in-parts");
+    let manifest =
+        "[package]\nname = \"root\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\nmembers = [\"base\", \"app\", \"lone\"]\n";
+    ws.write("Cargo.toml", manifest);
+    ws.write("src/lib.rs", "");
+    ws.write("base/data.txt", "data\n");
+    ws.lock();
+    let dir = "std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))";
+    let joined = format!("std::fs::read({dir}.join(\"base\").join(\"data.txt\")).unwrap()");
+    let walked =
+        format!("std::fs::read_dir({dir}).unwrap().find_map(|d| std::fs::read(d.unwrap().path().join(\"data.txt\")).ok()).unwrap()");
+    for read in [joined, walked] {
+        ws.write("tests/t.rs", &format!("#[test]\nfn same() {{\n    assert_eq!({read}, b\"data\\n\");\n}}\n"));
+        ws.commit(&read);
+        ws.write("base/data.txt", "other\n");
+        let (code, err) = ws.affected(&["main"]);
+        assert_eq!(code, Some(1), "{read}: {err}");
+        assert!(last(&err).contains("root"), "{read}: {err}");
         ws.reset();
     }
 }

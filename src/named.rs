@@ -83,6 +83,8 @@ pub struct Named {
     ups: BTreeSet<(usize, bool)>,
     /// It lists directories.
     lists: bool,
+    /// Of each string with a wildcard, in code with a glob: how far up it goes, and the parts before the one with the wildcard.
+    globs: BTreeSet<(usize, Vec<String>)>,
     /// The variables of [`GIVEN`] that it names.
     given: BTreeSet<&'static str>,
 }
@@ -246,6 +248,31 @@ fn walk(path: &str) -> (usize, Vec<String>) {
         }
     }
     (up, tail)
+}
+
+/// How many directories up a path goes that has a wildcard of a glob, and the parts before the one with the first. After a
+/// variable of a `format!` it starts again, from the directory that the variable is taken for.
+fn before_wildcard(path: &str) -> Option<(usize, Vec<String>)> {
+    let (mut start, mut at) = (0, 0);
+    loop {
+        at += path[at..].find(['*', '?', '[', '{'])?;
+        let rest = &path[at + 1..];
+        match path.as_bytes()[at] {
+            b'[' if !rest.split(['/', '\\']).next().is_some_and(|part| part.contains(']')) => at += 1,
+            b'{' => match rest.split_once('}') {
+                // `{a,b}` is one of the two, and `{a}` or `{:?}` is a variable.
+                Some((inside, _)) if !inside.contains(',') => {
+                    at += inside.len() + 2;
+                    start = at;
+                }
+                Some(_) => break,
+                None => at += 1,
+            },
+            _ => break,
+        }
+    }
+    let before = &path[start..at];
+    Some(walk(before.rfind(['/', '\\']).map_or("", |end| &before[..end])))
 }
 
 /// The directory `up` above `dir`.
@@ -461,20 +488,9 @@ impl Named {
         let attributes: BTreeSet<usize> = path_values(code).into_iter().collect();
         let lists: Vec<usize> = LISTS.iter().flat_map(|name| platforms::words(code, name).into_iter().map(|at| at + name.len())).collect();
         named.lists = !lists.is_empty();
-        // The brackets of each, also of `WalkDir::new(...)`.
-        let listing = lists.into_iter().filter_map(|end| {
-            let after = skip_space(code, end);
-            let open = if code[after..].starts_with(b"::") { after + 2 + ident(code, after + 2).len() } else { after };
-            Some((open, text.shut(open)?))
-        });
-        let mut listing: Vec<(usize, usize)> = listing.collect();
-        listing.sort_unstable();
-        // Each with the furthest end so far, so that the last one before a string tells whether any is around it.
-        let mut furthest = 0;
-        for (_, shut) in &mut listing {
-            furthest = furthest.max(*shut);
-            *shut = furthest;
-        }
+        // To the others a `*` is a name like any.
+        let globs = ["glob", "globwalk"].iter().any(|name| !platforms::words(code, name).is_empty());
+        let listing = text.brackets(lists);
         let macros = own_macros(code);
         for (&quote, call) in text.quotes.iter().zip(text.calls()) {
             let string = text.string(quote);
@@ -490,6 +506,7 @@ impl Named {
             } else if !string.contains('\n') && string.len() < 4096 {
                 named.ends.insert(platforms::last(&string).to_owned());
                 let (up, tail) = walk(&string);
+                named.globs.extend(before_wildcard(&string).filter(|_| globs));
                 named.parts.extend(string.split(['/', '\\']).filter(|p| !matches!(*p, "" | "." | "..")).map(str::to_owned));
                 if up > 0 && tail.is_empty() {
                     let before = listing.partition_point(|&(open, _)| open < quote.0);
@@ -594,10 +611,16 @@ impl Named {
         }
         let parts: BTreeSet<String> = self.parts.iter().map(|p| fold(p, targets.blind)).collect();
         let listed = self.listed(&dir, &package, targets.blind);
+        let wild = self.wild();
         for (i, (path, only_compiled)) in targets.files.iter().enumerate() {
-            let below =
-                |end: usize| listed.get(&path[..end]).is_some_and(|all| *all || (end + 1 < path.len() && parts.contains(&path[end])));
-            let lists = || self.lists && ((1..path.len()).any(below) || self.lists_part(path, &package, &parts, targets.top));
+            let below = |end: usize| {
+                listed.get(&path[..end]).is_some_and(|all| *all || wild || (end + 1 < path.len() && parts.contains(&path[end])))
+            };
+            // Code in a package above the file can list all of its own directory, and nothing in the code has to say so.
+            let lists = || {
+                let named = || (1..path.len()).any(below) || self.lists_part(path, &package, &parts, targets.top);
+                self.lists && (path.starts_with(&package) || named())
+            };
             if !only_compiled && (self.joins(path, &package, &parts) || lists()) {
                 add(i, Leads::Text);
             }
@@ -618,11 +641,16 @@ impl Named {
         self.climbs || self.written.iter().any(|w| w.how == How::Text && w.up > 0)
     }
 
-    /// Whether it can put `path` together from whole parts, as in `dir.join("..").join("a").join("x.txt")`: it goes up, and
-    /// names each part from the directory that the file and its own `package` are in. `parts` are the ones it names.
+    /// Whether a string starts with a wildcard, which stands for any name below the directory that it is joined to.
+    fn wild(&self) -> bool {
+        self.globs.contains(&(0, Vec::new()))
+    }
+
+    /// Whether it can put `path` together from whole parts, as in `dir.join("..").join("a").join("x.txt")`: it goes up, unless
+    /// `path` is below its own `package`, and names each part from the directory that both are in. `parts` are the ones it names.
     fn joins(&self, path: &[String], package: &[String], parts: &BTreeSet<String>) -> bool {
         let rest = &path[shared(path, package)..];
-        !rest.is_empty() && rest.iter().all(|part| parts.contains(part)) && self.leaves()
+        !rest.is_empty() && rest.iter().all(|part| parts.contains(part)) && (path.starts_with(package) || self.leaves())
     }
 
     /// The directories that a string names, for code that lists them. One that only goes up is mostly where a longer path starts
@@ -630,7 +658,8 @@ impl Named {
     fn listed(&self, dir: &[String], package: &[String], blind: bool) -> BTreeMap<Vec<String>, bool> {
         let ups = self.ups.iter().map(|&(up, all)| (up, Vec::new(), all));
         let texts = self.written.iter().filter(|w| w.how == How::Text);
-        let named = texts.map(|w| (w.up, w.tail.iter().map(|p| fold(p, blind)).collect(), true));
+        let whole = texts.map(|w| (w.up, &w.tail)).chain(self.globs.iter().map(|(up, tail)| (*up, tail)));
+        let named = whole.map(|(up, tail)| (up, tail.iter().map(|p| fold(p, blind)).collect(), true));
         let mut listed = BTreeMap::new();
         for (up, tail, all) in ups.chain(named).filter(|_| self.lists) {
             for base in [dir, package].into_iter().filter_map(|base| above(base, up)) {
@@ -641,9 +670,10 @@ impl Named {
     }
 
     /// Whether it goes up and names, of the directories that `path` is in, the one that its own `package` is in too or the next.
+    /// A wildcard at the start of a string names each.
     fn lists_part(&self, path: &[String], package: &[String], parts: &BTreeSet<String>, top: usize) -> bool {
         let at = shared(path, package);
-        let named = |i: usize| i >= top && i + 1 < path.len() && parts.contains(&path[i]);
+        let named = |i: usize| i >= top && i < path.len() && (self.wild() || (i + 1 < path.len() && parts.contains(&path[i])));
         (named(at) || at.checked_sub(1).is_some_and(named)) && self.leaves()
     }
 
@@ -879,6 +909,25 @@ impl Text {
         call.is_none_or(|call| call < nearest.open)
     }
 
+    /// The brackets after each of these names, which end there, also those of `WalkDir::new(...)`: sorted, and each with the
+    /// furthest end so far, so that the last one before a string tells whether any is around it.
+    fn brackets(&self, names: Vec<usize>) -> Vec<(usize, usize)> {
+        let code = &self.code[..];
+        let brackets = names.into_iter().filter_map(|end| {
+            let after = skip_space(code, end);
+            let open = if code[after..].starts_with(b"::") { after + 2 + ident(code, after + 2).len() } else { after };
+            Some((open, self.shut(open)?))
+        });
+        let mut brackets: Vec<(usize, usize)> = brackets.collect();
+        brackets.sort_unstable();
+        let mut furthest = 0;
+        for (_, shut) in &mut brackets {
+            furthest = furthest.max(*shut);
+            *shut = furthest;
+        }
+        brackets
+    }
+
     /// For each string, where the nearest call around it opens: a `(` right after a name.
     fn calls(&self) -> Vec<Option<usize>> {
         let mut calls = Vec::with_capacity(self.quotes.len());
@@ -1001,6 +1050,21 @@ mod tests {
             ("fn a() { read_dir(\"../c\"); }", "a/d/x.txt", None),
             ("fn a() { read_dir(\"d\"); }", "a/d/x.txt", None),
             ("fn a() { create_dir(\"../a\"); }", "a/d/x.txt", None),
+            // A wildcard stands for the name of the directory, or for a part of it.
+            ("fn a() { glob(\"../*/x.txt\"); }", "a/x.txt", text),
+            ("fn a() { glob(\"../**/*.txt\"); }", "a/d/x.txt", text),
+            ("fn a() { glob(\"../?/x.txt\"); }", "a/x.txt", text),
+            ("fn a() { glob(\"../[ab]/x.txt\"); }", "a/x.txt", text),
+            ("fn a() { glob(\"../{a,b}/x.txt\"); }", "a/x.txt", text),
+            ("fn a() { glob(\"../a/*.txt\"); }", "a/x.txt", text),
+            ("fn a() { glob(&format!(\"{}/../*/x.txt\", env!(\"CARGO_MANIFEST_DIR\"))); }", "a/x.txt", text),
+            ("fn a() { glob(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../*/x.txt\")); }", "a/x.txt", text),
+            ("fn a() { let top = dir.join(\"..\"); glob(top.join(\"*/x.txt\")); }", "a/x.txt", text),
+            ("fn a() { glob(dir.parent().unwrap().join(\"*/x.txt\")); }", "a/x.txt", text),
+            ("fn a() { glob(\"../c/*.txt\"); }", "a/x.txt", None),
+            ("fn a() { glob(\"*/x.txt\"); }", "a/x.txt", None),
+            ("fn a() { read(\"../*/x.txt\"); }", "a/x.txt", None),
+            ("fn a() { stack.pop(); read_dir(dir); parse(\"use b::{c, d};\"); }", "a/x.txt", None),
             ("fn a() { read(\"../a/donn\\u{e9}es.txt\"); }", "a/donn\u{e9}es.txt", text),
             ("fn a() { read(\"../a/\\\n    x.txt\"); }", "a/x.txt", text),
         ] {
@@ -1014,6 +1078,49 @@ mod tests {
         let blind = |text: &str| leads_from("/w/b/src", text, "a/D/x.txt", true);
         assert_eq!(blind("fn a() { read_dir(\"../A/d\"); }"), text);
         assert_eq!(blind("fn a() { read(dir.join(\"..\").join(\"A\").join(\"d\").join(\"X.txt\")); }"), text);
+    }
+
+    #[test]
+    fn a_package_above_the_file_needs_no_way_up() {
+        let text = Some(Leads::Text);
+        for (code, answer) in [
+            ("fn a() { read(dir.join(\"a\").join(\"d\").join(\"x.txt\")); }", text),
+            ("fn a() { read(dir.join(\"a/d\").join(\"x.txt\")); }", text),
+            ("fn a() { read(dir.join(\"a\").join(\"x.txt\")); }", None),
+            ("fn a() { read(dir.join(\"a\").join(\"d\").join(\"y.txt\")); }", None),
+            ("fn a() { WalkDir::new(env!(\"CARGO_MANIFEST_DIR\")); }", text),
+            ("fn a() { read_dir(\".\"); }", text),
+            ("fn a() { glob(\"*/d/x.txt\"); }", text),
+            ("fn a() { read(env!(\"CARGO_MANIFEST_DIR\")); }", None),
+        ] {
+            let mut targets = Targets::new(false).inside("/w");
+            targets.add("/w/a/d/x.txt", "/w/a", false);
+            let found = Named::of(code).leads(Place { dir: "/w/tests", package: "/w" }, &targets);
+            assert_eq!(found.get(&0).copied(), answer, "{code}");
+        }
+    }
+
+    #[test]
+    fn the_directory_before_a_wildcard_is_what_a_glob_lists() {
+        for (path, before) in [
+            ("../*/x", Some((1, vec![]))),
+            ("../a/b*/x", Some((1, vec!["a"]))),
+            ("a/**/*.rs", Some((0, vec!["a"]))),
+            ("*", Some((0, vec![]))),
+            ("{dir}/../a/{b,c}/x", Some((1, vec!["a"]))),
+            ("../{b/c,d}/x", Some((1, vec![]))),
+            ("../a/{x}", None),
+            ("{:?}", None),
+            ("{", None),
+            ("a[", None),
+            ("[/]", None),
+            ("\u{e9}/\u{e9}*", Some((0, vec!["\u{e9}"]))),
+            ("../a/x.txt", None),
+            ("", None),
+        ] {
+            let before = before.map(|(up, tail)| (up, tail.into_iter().map(str::to_owned).collect::<Vec<_>>()));
+            assert_eq!(before_wildcard(path), before, "{path}");
+        }
     }
 
     #[test]
