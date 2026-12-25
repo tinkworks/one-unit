@@ -66,7 +66,6 @@ went from passing to failing, but for one of gitoxide's that measures CPU time. 
   ([#114](https://github.com/tinkworks/one-unit/issues/114)).
 - **The reads** found one commit in gitoxide, 3a268c29b, that changes a file (`.gitattributes`) which git opens in the tests of a
   crate that isn't tested. Those tests passed. This leaves manifests out: many gitoxide tests run cargo, which opens all of them.
-
 - **gitoxide's tests ran in two parts**, the 25 newest commits and later the 75 older ones, on two VMs of the same kind.
 
 **Not covered:**
