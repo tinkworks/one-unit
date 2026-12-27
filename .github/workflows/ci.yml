@@ -93,7 +93,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' }}
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-nextest@0.9.152
       - if: ${{ !inputs.test }}
@@ -116,7 +116,7 @@ jobs:
       # Nothing here compiles, so the runner's own Rust does: installing the pinned one takes 7 s.
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+      - uses: tinkworks/ci-setup@942d9da9bed2000b5e47b93f2f5128263db4f200 # v0.3.12
         with:
           sha: ${{ inputs.ref }}
           fetch-depth: 0 # lock-rules compares with the parent; release-plan needs every tag when the version changed
@@ -125,7 +125,7 @@ jobs:
             lock-rules
             release-plan
             repo-rules
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny@0.22.2,cargo-shear@1.14.1,typos@1.53.0,zizmor@1.33.1
       - run: |
