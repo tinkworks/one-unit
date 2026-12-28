@@ -654,6 +654,9 @@ Twelve crates of 200 documented items that use clap, Apple M3 Max busy with othe
 build, medians of 7 runs of `one-unit rustdoc -p <each>`: 0.46 s when nothing changed, 0.51 s after an edit to one of them. The first
 run in an empty target directory took 3.3 s, and 0.7 s after a `cargo doc`, because it uses what that compiled.
 
+It reports what `cargo doc` reports without and with `--document-private-items`, and what both say once: `tests/cli.rs` compares them
+on a crate for each rustdoc lint.
+
 ## Exit codes
 
 | Code | Meaning |
