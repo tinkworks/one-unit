@@ -499,19 +499,21 @@ fn one_pass(env: &Environment, args: &[String], out: &Path, private: bool, stabl
     Ok((pass, depfile(out)))
 }
 
-/// What a diagnostic is, for printing it once: its lint (or message) and where it points.
-fn identity(line: &str) -> Option<(String, String)> {
+/// What a diagnostic is, for printing it once: its lint, its message and where it points. The passes can word its notes
+/// differently, not its message. The place alone isn't enough: where rustdoc can't map a doc attribute's text to the source,
+/// such as with `\u{5b}` in it, each lint in it points at the whole attribute.
+fn identity(line: &str) -> Option<String> {
     let diagnostic: Value = serde_json::from_str(line).ok()?;
     let message = diagnostic.get("message")?.as_str()?;
     diagnostic.get("level")?;
-    let code = diagnostic.pointer("/code/code").and_then(Value::as_str).unwrap_or(message);
+    let code = diagnostic.pointer("/code/code").and_then(Value::as_str).unwrap_or("");
     let spans = diagnostic.get("spans").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     let primary: Vec<String> = spans
         .iter()
         .filter(|s| s.get("is_primary").and_then(Value::as_bool).unwrap_or(false))
         .map(|s| format!("{}:{}:{}", s["file_name"].as_str().unwrap_or(""), s["byte_start"], s["byte_end"]))
         .collect();
-    Some((code.to_owned(), primary.join(",")))
+    Some(format!("{code}\0{message}\0{}", primary.join(",")))
 }
 
 /// Whether `line` is rustc's closing count (`aborting due to 3 previous errors`, `5 warnings emitted`), which the merged
@@ -525,10 +527,10 @@ fn is_count(line: &str) -> bool {
         && (message.starts_with("aborting due to ") || message.ends_with(" emitted"))
 }
 
-/// The passes' output as one: each line once (a diagnostic once however each pass worded it), the first pass's first, and
-/// one count of the errors at the end.
+/// The passes' output as one: each line once, the first pass's first, and one count of the errors at the end. A diagnostic
+/// is there as often as in the pass that has it most: two that are alike in all but their notes are still two.
 fn merge(passes: &[&Pass]) -> (String, String) {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut stdout = String::new();
     for line in passes.iter().flat_map(|p| p.stdout.lines()) {
         if seen.insert(line.to_owned()) {
@@ -538,20 +540,28 @@ fn merge(passes: &[&Pass]) -> (String, String) {
     }
     let mut stderr = String::new();
     let mut errors = 0_usize;
-    for line in passes.iter().flat_map(|p| p.stderr.lines()) {
-        if is_count(line) {
-            continue;
-        }
-        let new = match identity(line) {
-            Some((code, at)) => seen.insert(format!("{code}\0{at}")),
-            None => seen.insert(line.to_owned()),
-        };
-        if new {
-            if serde_json::from_str::<Value>(line).is_ok_and(|d| d.get("level").and_then(Value::as_str) == Some("error")) {
-                errors += 1;
+    let mut printed: BTreeMap<String, usize> = BTreeMap::new();
+    for pass in passes {
+        let mut in_pass: BTreeMap<String, usize> = BTreeMap::new();
+        for line in pass.stderr.lines().filter(|line| !is_count(line)) {
+            let new = match identity(line) {
+                Some(what) => {
+                    let nth = in_pass.entry(what.clone()).or_default();
+                    *nth += 1;
+                    let printed = printed.entry(what).or_default();
+                    let new = *nth > *printed;
+                    *printed = (*printed).max(*nth);
+                    new
+                }
+                None => seen.insert(line.to_owned()),
+            };
+            if new {
+                if serde_json::from_str::<Value>(line).is_ok_and(|d| d.get("level").and_then(Value::as_str) == Some("error")) {
+                    errors += 1;
+                }
+                stderr.push_str(line);
+                stderr.push('\n');
             }
-            stderr.push_str(line);
-            stderr.push('\n');
         }
     }
     if errors > 0 {
@@ -834,7 +844,9 @@ mod tests {
     #[test]
     fn a_diagnostic_both_passes_report_is_printed_once_and_a_private_only_one_is_kept() {
         let link = diagnostic("error", "rustdoc::private_intra_doc_links", 10, "links to private item `A`");
-        let link_private = diagnostic("error", "rustdoc::private_intra_doc_links", 10, "links to private item `A` (worded again)");
+        // What rustdoc does: the same message with another note.
+        let link_private = link.replace(r#""children":[]"#, r#""children":[{"message":"resolves only because you passed"}]"#);
+        assert_ne!(link, link_private);
         let html = diagnostic("error", "rustdoc::invalid_html_tags", 40, "unclosed HTML tag `b`");
         let count = r#"{"message":"aborting due to 1 previous error","code":null,"level":"error","spans":[],"children":[],"rendered":"x"}"#;
         let plain = pass_with(1, &[link.clone(), count.to_owned()]);
@@ -854,6 +866,22 @@ mod tests {
         let c = diagnostic("error", "rustdoc::invalid_html_tags", 1, "a");
         let (_, stderr) = merge(&[&pass_with(1, &[a, b, c])]);
         assert_eq!(stderr.lines().count(), 4, "{stderr}");
+    }
+
+    #[test]
+    fn one_lint_twice_at_one_place_is_two_diagnostics_and_each_is_printed_once() {
+        let one = diagnostic("error", "rustdoc::broken_intra_doc_links", 1, "unresolved link to `one`");
+        let two = diagnostic("error", "rustdoc::broken_intra_doc_links", 1, "unresolved link to `two`");
+        // The same link on another line of the attribute: only the note says which.
+        let again = one.replace(r#""children":[]"#, r#""children":[{"message":"appears in this line"}]"#);
+        assert_ne!(one, again);
+        let plain = pass_with(1, &[one.clone(), two.clone()]);
+        let private = pass_with(1, &[two.clone(), one.clone(), again.clone()]);
+        let (_, stderr) = merge(&[&plain, &private]);
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(lines[..3], [&one, &two, &again], "{stderr}");
+        assert!(lines[3].contains("aborting due to 3 previous errors"), "{stderr}");
+        assert_eq!(lines.len(), 4, "{stderr}");
     }
 
     #[test]

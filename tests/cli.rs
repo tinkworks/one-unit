@@ -5299,6 +5299,64 @@ fn rustdoc_fails_each_rustdoc_lint_and_only_the_crates_that_break_one() {
     assert_eq!(code, Some(125), "{text}");
 }
 
+/// The diagnostics in cargo's JSON messages, by crate, lint, message and place, each with its text as often as it was reported.
+/// Less rustc's closing counts, which name no place.
+fn doc_diagnostics(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in text.lines().filter(|line| line.starts_with('{')) {
+        let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+        let message = &value["message"];
+        if value["reason"] != "compiler-message" || message["spans"].as_array().unwrap().is_empty() {
+            continue;
+        }
+        let at: Vec<String> = message["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["is_primary"] == true)
+            .map(|s| format!("{}:{}:{}", s["file_name"], s["byte_start"], s["byte_end"]))
+            .collect();
+        let what = format!("{} {} {} {} {at:?}", value["target"]["name"], message["level"], message["code"]["code"], message["message"]);
+        found.entry(what).or_default().push(message["rendered"].as_str().unwrap().to_owned());
+    }
+    found
+}
+
+/// It says what `cargo doc` says without and with `--document-private-items`, no less and nothing of its own, and what both of
+/// those say once. In `one-place` rustdoc can't map the text of an attribute to the source, so all in it is at one place.
+#[test]
+fn rustdoc_reports_the_diagnostics_of_both_cargo_doc_passes_once() {
+    let root = rustdoc_workspace("both");
+    put(&root, "crates/one-place/Cargo.toml", &package("one-place", ""));
+    let docs = r"See [`o\u{6e}e`] and [`tw\u{6f}`].\n\nAgain [`o\u{6e}e`], <\x69> and <\x62>.";
+    put(&root, "crates/one-place/src/lib.rs", &format!("//! Crate.\n\n#[doc = \"{docs}\"]\npub fn f() {{}}\n"));
+    let doc = |more: &[&str]| {
+        let mut cargo = cargo();
+        cargo.args(["doc", "--workspace", "--no-deps", "--keep-going", "--message-format", "json"]).args(more);
+        let (code, text) = output_in(&root, cargo, &[("RUSTDOCFLAGS", "-D warnings".as_ref())]);
+        assert_eq!(code, Some(101), "{text}");
+        doc_diagnostics(&text)
+    };
+    let (public, private) = (doc(&[]), doc(&["--document-private-items"]));
+    assert_eq!(public.keys().filter(|what| what.contains("one-place") || what.contains("one_place")).count(), 4, "{public:#?}");
+
+    let mut args = vec!["-p", "one-place", "-p", "clean"];
+    args.extend(RUSTDOC_DEFECTS.iter().flat_map(|(name, _)| ["-p", name]));
+    args.extend(["--", "--message-format", "json"]);
+    let (code, text) = rustdoc_in(&root, &args, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    let ours = doc_diagnostics(&text);
+
+    let names = public.keys().chain(private.keys()).collect::<BTreeSet<_>>();
+    assert_eq!(ours.keys().collect::<BTreeSet<_>>(), names);
+    for (what, texts) in &ours {
+        let of = |pass: &BTreeMap<String, Vec<String>>| pass.get(what).cloned().unwrap_or_default();
+        let (public, private) = (of(&public), of(&private));
+        assert_eq!(texts.len(), public.len().max(private.len()), "how often: {what}");
+        assert!(texts.iter().all(|text| public.contains(text) || private.contains(text)), "{what}: {texts:?}");
+    }
+}
+
 /// A crate that passed isn't linted again while its sources, its flags and the toolchain are the same, even when every file
 /// is new to cargo; and it is when one of them changes.
 #[test]
