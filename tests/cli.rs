@@ -311,7 +311,7 @@ impl Ws {
         }
         let Some((_, ran)) = answer.rsplit_once(": clippy") else { return };
         let mut run = BTreeMap::from([("clippy", BTreeSet::new()), ("test", BTreeSet::new())]);
-        for part in format!("clippy{ran}").trim_end_matches(')').split("; ") {
+        for part in format!("clippy{ran}").trim_end_matches(')').split("; ").filter(|part| !part.starts_with("tests not run: ")) {
             let part = part.trim_start_matches("for changed features ").split(" (built with ").next().unwrap();
             let (tested, crates) = match part.strip_prefix("clippy and test ") {
                 Some(crates) => (true, crates),
@@ -406,7 +406,7 @@ fn affected_runs_the_changed_crates_and_their_dependents() {
     ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n");
     let (code, err) = ws.affected_in("base/src", &main);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
 
     // Staged, and a crate nobody uses: nothing to check after its tests.
     ws.reset();
@@ -443,6 +443,19 @@ fn affected_runs_the_changed_crates_and_their_dependents() {
     let (code, err) = ws.affected(&main);
     assert_eq!(code, Some(0), "{err}");
     assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test lone ("), "{err}");
+}
+
+#[test]
+fn affected_says_whose_tests_did_not_run() {
+    let ws = Ws::new("untested-dependents");
+    // A test of `app` that the change breaks: nothing runs it, and the pass says so.
+    ws.write("app/tests/a.rs", "#[test]\nfn answer() {\n    assert_eq!(base::answer(), 42);\n}\n");
+    ws.git(&["add", "app"]);
+    ws.git(&["commit", "-qm", "a test of base in app"]);
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n");
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected HEAD: clippy and test base; clippy app; tests not run: app ("), "{err}");
 }
 
 #[test]
@@ -768,7 +781,7 @@ fn affected_goes_by_the_lists_in_the_manifests() {
     }
     let (code, err) = ws.affected_in("rust", &["main", "--ignore", "scripts"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
 
     // Where the link leads is read too. What the change itself removes can still be in `ignore`.
     ws.reset();
@@ -777,7 +790,7 @@ fn affected_goes_by_the_lists_in_the_manifests() {
     fs::remove_dir_all(ws.dir.join("docs")).unwrap();
     let (code, err) = ws.affected_in("rust", &["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
 
     // Nothing ran. `ignore` names a link, and not what it leads to.
     ws.reset();
@@ -1059,7 +1072,7 @@ fn affected_builds_the_crate_that_names_a_deleted_file_of_another_with_a_path() 
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(125), "{err}");
     assert!(last(&err).contains("base/src/shared.rs is gone and a `mod`"), "{err}");
-    assert!(last(&err).contains("clippy and test base, lone; clippy app)"), "{err}");
+    assert!(last(&err).contains("clippy and test base, lone; clippy app; tests not run: app)"), "{err}");
 }
 
 #[test]
@@ -2158,7 +2171,7 @@ fn affected_reads_many_symlinks_once_and_selects_nobody_for_one_that_leads_aroun
     ws.write("base/data.txt", "other\n");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).contains("clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).contains("clippy and test base; clippy app; tests not run: app ("), "{err}");
     ws.reset();
 
     // One of them is on the way to a file.
@@ -2204,7 +2217,7 @@ fn affected_reads_many_symlinks_once_and_selects_nobody_for_one_that_leads_aroun
     ws.write("base/data.txt", "other\n");
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).contains("clippy and test base, lone; clippy app ("), "{err}");
+    assert!(last(&err).contains("clippy and test base, lone; clippy app; tests not run: app ("), "{err}");
     ws.reset();
 
     // Two in each directory, both to the next: twice as many paths each time.
@@ -2922,7 +2935,7 @@ fn affected_checks_who_shares_a_dependency_that_gains_a_feature() {
     ws.write("base/Cargo.toml", &format!("{}\n[package.metadata.x]\ny = 1\n", uses("base", "dep", "\"more\"")));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
     ws.reset();
     ws.write("third/Cargo.toml", &uses("third", "dep", "\"more\""));
     ws.lock();
@@ -2930,7 +2943,7 @@ fn affected_checks_who_shares_a_dependency_that_gains_a_feature() {
     ws.write("base/Cargo.toml", &uses("base", "dep", ""));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
 }
 
 #[test]
@@ -3702,7 +3715,9 @@ fn affected_runs_the_tests_a_filterset_matches_under_nextest() {
     let (code, err) = ws.affected(&["main", "--filterset", "not test(breaks)"]);
     assert_eq!(code, Some(0), "{err}");
     assert!(
-        last(&err).starts_with("one-unit: passed: affected main --filterset 'not test(breaks)': clippy and test base; clippy app ("),
+        last(&err).starts_with(
+            "one-unit: passed: affected main --filterset 'not test(breaks)': clippy and test base; clippy app; tests not run: app ("
+        ),
         "{err}"
     );
     let (code, err) = ws.affected(&["main", "--filterset", "test(breaks)"]);
@@ -3843,7 +3858,7 @@ fn affected_tells_a_crate_from_another_of_its_name() {
     ws.write("base/src/lib.rs", &LIB_TESTED.replace("2 + 2, 4", "3 + 3, 6"));
     let (code, err) = ws.affected(&["main"]);
     assert_eq!(code, Some(0), "{err}");
-    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app ("), "{err}");
+    assert!(last(&err).starts_with("one-unit: passed: affected main: clippy and test base; clippy app; tests not run: app ("), "{err}");
 }
 
 impl Ws {
