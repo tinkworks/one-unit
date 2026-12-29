@@ -204,7 +204,7 @@ only the directories are checked, as before, because `ps` has no session id ther
 
 ```console
 $ one-unit affected origin/main
-one-unit: passed: affected origin/main: clippy and test core; clippy app (0.80 s)
+one-unit: passed: affected origin/main: clippy and test core; clippy app; tests not run: app (0.80 s)
 ```
 
 The change is every file that differs between the merge base of the base and `HEAD`, and the working tree:
@@ -721,7 +721,8 @@ git bisect run one-unit test rb::e2e serves_http
   a pass with it vouches only for the tests it matched; it takes no other nextest arguments, so no `--profile`. With `--all-features`, code that is only
   there while a feature is off isn't checked. A crate that uses a changed crate or package only for another
   platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
-- `affected` lints dependents, which type-checks them; their tests don't run. Code of theirs that clippy never
+- `affected` lints dependents, which type-checks them; their tests don't run, and a pass names them after
+  `tests not run:`. A test there that the change breaks still passes. Code of theirs that clippy never
   sees, under `#[cfg(not(clippy))]`, isn't checked.
 - Whether something compiled a changed source file is asked per file. Code in it that a `cfg` turns off isn't
   noticed, not even all of it (`#![cfg(windows)]` or `#![cfg(feature = "x")]` at its top). Nor is a file that is

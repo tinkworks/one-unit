@@ -1335,6 +1335,15 @@ fn clippy_affected(base: &str, ignore: &[String]) -> anyhow::Result<(Verdict, St
     Ok((Verdict::Passed, what))
 }
 
+/// What `affected` did. A break that only a dependent's tests see is not found, so it says whose tests nothing ran.
+fn summary(what: &str, mut ran: Vec<String>, linted: &[Krate], tested: &BTreeSet<Krate>) -> String {
+    let skipped: Vec<&Krate> = linted.iter().filter(|k| !tested.contains(k)).collect();
+    if !skipped.is_empty() {
+        ran.push(format!("tests not run: {}", names(skipped)));
+    }
+    format!("{what}: {}", ran.join("; "))
+}
+
 /// Clippy the changed crates and their dependents, then test the changed ones; the first step to fail ends it. Only then the
 /// members that a changed feature reaches, so that nothing which is there for them can hide a failure.
 /// A passing run still says so when a changed file is one that no step covers, or a source file that nothing compiled.
@@ -1427,7 +1436,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     if ran.is_empty() {
         return Err(change.nothing());
     }
-    let ran = format!("{what}: {}", ran.join("; "));
+    let ran = summary(&what, ran, crates, &checked);
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
