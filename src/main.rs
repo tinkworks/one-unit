@@ -761,10 +761,14 @@ impl<'a> Shared<'a> {
     }
 }
 
-/// Clippy, then test, the members in `shared`. `steps` have passed.
-fn recheck(shared: &Shared<'_>, steps: &[(&str, Vec<Krate>); 2], filterset: Option<&str>) -> anyhow::Result<(Verdict, String)> {
+/// Clippy, then test, the members in `shared`. `steps` have passed. With the others whose tests ran too, for their features.
+fn recheck(
+    shared: &Shared<'_>,
+    steps: &[(&str, Vec<Krate>); 2],
+    filterset: Option<&str>,
+) -> anyhow::Result<(Verdict, String, BTreeSet<Krate>)> {
     let nodes = &shared.workspace.nodes;
-    let mut helpers = BTreeSet::new();
+    let (mut helpers, mut tested) = (BTreeSet::new(), BTreeSet::new());
     for (verb, done) in steps {
         let mut crates = shared.step(done)?;
         if crates.is_empty() {
@@ -780,15 +784,19 @@ fn recheck(shared: &Shared<'_>, steps: &[(&str, Vec<Krate>); 2], filterset: Opti
             // with that crate too.
             let more = &affected::who_uses(nodes, &shared.others(&crates)?) - &crates;
             if more.is_empty() {
-                return Ok((Verdict::Failed, format!("{verb} {}", names(&crates))));
+                return Ok((Verdict::Failed, format!("{verb} {}", names(&crates)), tested));
             }
             say(&format!("{verb} again with {}, for the features of the whole workspace", names(&more)));
             crates.extend(more);
         }
-        helpers.extend(&crates - &shared.crates);
+        let more = &crates - &shared.crates;
+        if *verb == "test" {
+            tested.clone_from(&more);
+        }
+        helpers.extend(more);
     }
     let with = if helpers.is_empty() { String::new() } else { format!(" (built with {})", names(&helpers)) };
-    Ok((Verdict::Passed, format!("clippy and test {}{with}", names(&shared.crates))))
+    Ok((Verdict::Passed, format!("clippy and test {}{with}", names(&shared.crates)), tested))
 }
 
 /// `path` past its symlinks, if it is there.
@@ -1412,7 +1420,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         }
     }
 
-    let mut ran = Vec::new();
+    let (mut ran, mut helped, mut blind) = (Vec::new(), BTreeSet::new(), None);
     let [(_, crates), (_, tested)] = &steps;
     if !tested.is_empty() {
         ran.push(format!("clippy and test {}", names(tested)));
@@ -1421,14 +1429,14 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
         ran.push(format!("clippy {}", names(crates.iter().filter(|k| !tested.contains(k)))));
     }
     let mut checked: BTreeSet<Krate> = tested.iter().cloned().collect();
-    let mut blind = None;
     match change.shared(&steps) {
         Ok(Some(shared)) => match recheck(&shared, &steps, filterset)? {
-            (Verdict::Passed, which) => {
+            (Verdict::Passed, which, helpers) => {
+                helped = helpers;
                 ran.push(format!("for changed features {which}"));
                 checked.extend(shared.crates);
             }
-            (verdict, which) => return Ok((verdict, format!("{what}: {which}")).into()),
+            (verdict, which, _) => return Ok((verdict, format!("{what}: {which}")).into()),
         },
         Ok(None) => {}
         Err(why) => blind = Some(why),
@@ -1436,7 +1444,7 @@ fn affected(base: &str, ignore: &[String], all_features: bool, filterset: Option
     if ran.is_empty() {
         return Err(change.nothing());
     }
-    let ran = summary(&what, ran, crates, &checked);
+    let ran = summary(&what, ran, crates, &(&checked | &helped));
     let unchecked = plan.unchecked();
     let untested: Vec<&Path> = untested.difference(&unread).map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();
     let unread: Vec<&Path> = unread.iter().map(PathBuf::as_path).filter(|f| !unchecked.contains(f)).collect();

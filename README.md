@@ -722,7 +722,7 @@ git bisect run one-unit test rb::e2e serves_http
   there while a feature is off isn't checked. A crate that uses a changed crate or package only for another
   platform, or behind a feature that is off, is not among its users. It needs `git` on `PATH`.
 - `affected` lints dependents, which type-checks them; their tests don't run, and a pass names them after
-  `tests not run:`. A test there that the change breaks still passes. Code of theirs that clippy never
+  `tests not run:`. `affected` still passes when the change breaks a test there. Code of theirs that clippy never
   sees, under `#[cfg(not(clippy))]`, isn't checked.
 - Whether something compiled a changed source file is asked per file. Code in it that a `cfg` turns off isn't
   noticed, not even all of it (`#![cfg(windows)]` or `#![cfg(feature = "x")]` at its top). Nor is a file that is

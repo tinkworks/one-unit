@@ -3167,6 +3167,44 @@ fn affected_does_not_blame_the_change_for_a_feature_that_another_crate_gives() {
     assert!(last(&err).starts_with("one-unit: FAILED: affected main: clippy lone, third ("), "{err}");
 }
 
+/// `fourth` is linted because `third` changed. It doesn't use `dep`, so only the feature of `extra` that `lone` needs can bring
+/// its tests in.
+#[test]
+fn affected_does_not_say_that_the_tests_of_a_helper_did_not_run() {
+    let ws = Ws::with_shared("shared-helper");
+    let members = "[workspace]\nmembers = [\"base\", \"app\", \"lone\", \"third\", \"fourth\"]\nexclude = [\"vendor\"]\nresolver = \"3\"\n";
+    ws.write("Cargo.toml", members);
+    let both = "[dependencies]\ndep = { path = \"../vendor/dep\" }\nextra = { path = \"../vendor/extra\" }\n";
+    ws.write("lone/Cargo.toml", &package("lone", both));
+    ws.write("lone/src/lib.rs", "pub fn run() {\n    extra::more()\n}\n");
+    let asks = "[dependencies]\nthird = { path = \"../third\" }\nextra = { path = \"../vendor/extra\", features = [\"more\"] }\n";
+    ws.write("fourth/Cargo.toml", &package("fourth", asks));
+    ws.write("fourth/src/lib.rs", "#[test]\nfn helps() {}\n");
+    ws.lock();
+    ws.commit("a helper that is a dependent");
+    let change = || {
+        ws.write("base/Cargo.toml", &uses("base", "dep", ""));
+        ws.write("third/src/lib.rs", "// x\n");
+    };
+    let says = "one-unit: passed: affected main: clippy and test base, third; clippy app, fourth; \
+                for changed features clippy and test app, lone (built with fourth)";
+    change();
+    let (code, err) = ws.affected(&["main"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("one-unit: test again with fourth, for the features of the whole workspace\n"), "{err}");
+    assert!(last(&err).starts_with(&format!("{says} (")), "{err}");
+
+    // Only clippy needs the feature, so only clippy ran for `fourth`.
+    ws.reset();
+    ws.write("lone/src/lib.rs", "#[cfg(clippy)]\npub fn run() {\n    extra::more()\n}\n");
+    ws.commit("for clippy alone");
+    change();
+    let (code, err) = ws.affected(&["HEAD"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("one-unit: clippy again with fourth,") && !err.contains("test again"), "{err}");
+    assert!(last(&err).starts_with(&format!("{}; tests not run: fourth (", says.replace("main", "HEAD"))), "{err}");
+}
+
 #[test]
 fn affected_cant_tell_when_the_features_before_the_change_cant_be_read() {
     let ws = Ws::with_shared("shared-unread");
