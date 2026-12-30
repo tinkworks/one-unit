@@ -162,7 +162,7 @@ run = "one-unit affected {base}"
 checks = ["rust", "cargo"]
 quick = true                  # also in --quick
 soft = true                   # an exit code other than 0, 1 or 2: say why and go on
-skips = ["clippy", "test"]     # a pass means these need not run
+skips = ["clippy", "test"]     # not run after a pass, which covers less than they do: see below
 missing = "cargo deny --version"    # if it fails, the step is skipped
 why = "cargo-deny isn't installed"  # and this is said
 ```
@@ -172,6 +172,11 @@ The change is every file since the merge base with the base, plus uncommitted an
 Without a merge base, when the path table can't be read, or when the name of a changed file isn't UTF-8, every step runs
 (with `--quick`, every quick one): never nothing. A step that names a check
 the table doesn't have never runs, except with `--all`.
+
+A step that passes shows only the last `one-unit: ` line of its output, if it has one. Read it when the step skips others: a
+pass of `affected` doesn't cover the tests of the crates it names after `tests not run:`, so a change that breaks one of
+those passes the gate above, and `test`, which would have found it, is skipped. Leave `test` out of `skips` to run it too, or
+leave it to CI.
 
 `one-unit plan` is `prepush --plan` in the normal mode. `one-unit hook install` points git at `.githooks/` and writes
 its `pre-push` to run `one-unit prepush` (`--binary` names another one; `--force` replaces a hook that differs). Skip

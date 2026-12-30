@@ -178,6 +178,10 @@ impl Prepush {
             let out = output(cmd, false)?;
             let took = seconds(began.elapsed());
             if out.status.success() {
+                // It can say what the pass didn't cover, as `affected`'s "tests not run", which a skipped step would have.
+                if let Some(line) = verdict(&out.stdout, &out.stderr) {
+                    line_out(&line);
+                }
                 say(&format!("{} ok {took}", step.name));
                 for skip in &step.skips {
                     skipped.insert(skip, &step.name);
@@ -266,6 +270,13 @@ fn reasons(stdout: &[u8], stderr: &[u8]) -> Vec<String> {
     lines
 }
 
+/// The last line one-unit itself said in a step that passed, if the step ran it. It is on stderr, unless the step sent it to stdout.
+fn verdict(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    [stderr, stdout]
+        .into_iter()
+        .find_map(|bytes| String::from_utf8_lossy(bytes).lines().rfind(|line| line.starts_with("one-unit: ")).map(str::to_owned))
+}
+
 /// Nobody reading it doesn't change the answer.
 fn line_out(line: &str) {
     drop(writeln!(std::io::stderr(), "{line}"));
@@ -325,6 +336,14 @@ mod tests {
         ] {
             assert!(step(&bad, 0, manifest).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_verdict_is_the_last_line_of_one_unit() {
+        let err = b"one-unit: first\none-unit: passed: a\n    Finished\n";
+        assert_eq!(verdict(b"one-unit: out\n", err).as_deref(), Some("one-unit: passed: a"));
+        assert_eq!(verdict(b"one-unit: out\nmore\n", b"    Finished\n").as_deref(), Some("one-unit: out"));
+        assert_eq!(verdict(b"says one-unit: no\n", b""), None);
     }
 
     #[test]

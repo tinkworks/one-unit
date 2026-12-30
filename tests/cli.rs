@@ -5086,6 +5086,36 @@ why = "no tool here"
     assert!(!err.contains("slow\n") && !err.contains("needs\n"), "{err}");
 }
 
+/// The step that a pass skips can be the one that would have found the break, so the pass says what it didn't run.
+#[test]
+fn prepush_says_whose_tests_a_passing_affected_step_didnt_run() {
+    let ws = Ws::new("prepush-untested");
+    let steps = r#"
+[[workspace.metadata.one-unit.prepush.step]]
+name = "affected"
+run = "\"$ONE_UNIT\" affected {base}"
+skips = ["test"]
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "test"
+run = "exit 1"
+
+[[workspace.metadata.one-unit.prepush.step]]
+name = "other"
+run = "echo quiet"
+"#;
+    gate(&ws, steps);
+    ws.commit("the gate");
+    ws.write("base/src/lib.rs", "pub fn answer() -> u32 {\n    43\n}\n\n#[test]\nfn adds() {\n    assert_eq!(2 + 2, 4);\n}\n");
+    let (code, err) = ws.one_unit(".", &["prepush", "--base", "HEAD"], &[("ONE_UNIT", env!("CARGO_BIN_EXE_one-unit"))]);
+    assert_eq!(code, Some(0), "{err}");
+    let says = "one-unit: passed: affected HEAD: clippy and test base; clippy app; tests not run: app (";
+    assert_eq!(err.lines().filter(|line| line.starts_with(says)).count(), 1, "{err}");
+    assert!(err.contains("test skipped (affected passed)"), "{err}");
+    // Another command's output stays out of a pass.
+    assert!(err.contains("other ok") && !err.contains("quiet"), "{err}");
+}
+
 #[test]
 fn prepush_goes_on_when_a_soft_step_cant_tell() {
     let ws = Ws::new("prepush-soft");
